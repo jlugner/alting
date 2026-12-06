@@ -1,0 +1,37 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+
+# SwiftPM / Xcode / Apple generated binary artifacts
+/apps/apple/.build/
+/apps/apple/.swiftpm/
+/apps/apple/Artifacts/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# Runtime databases, uploads, releases & local config/secrets
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+*.dmg
+*.zip
+/uploads/
+/releases/
+.env
+.env.*
+config.toml
+servers.json
+
+# OS / Editor junk
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+.idea/
+.vscode/
+*.swp
+*~

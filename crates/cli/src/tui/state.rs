@@ -1,0 +1,1062 @@
+use alting_protocol::{
+    AgentConfigView, ChannelId, ChannelKind, ChannelView, EventEnvelope, InteractivePromptView,
+    MessageBlock, MessageId, MessageView, PrincipalId, PrincipalKind, PrincipalView, PromptId,
+    PromptOption, PromptStyle, SearchHit,
+};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const QUICK_EMOJIS: [&str; 4] = ["👀", "✅", "👍", "🚀"];
+pub const COMPACT_COLLAPSE_COLS: u16 = 76;
+pub const COMPACT_EXPAND_COLS: u16 = 82;
+pub const INSPECTOR_OVERLAY_COLS: u16 = 104;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusPane {
+    Sidebar,
+    Timeline,
+    Composer,
+    Inspector,
+    InspectorComposer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorKind {
+    Thread,
+    Pins,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connecting,
+    Connected,
+    Reconnecting,
+    Disconnected,
+}
+
+impl ConnectionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Connected => "live",
+            Self::Reconnecting => "reconnecting",
+            Self::Disconnected => "offline",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum SidebarEntry {
+    Channel(ChannelView),
+    Direct {
+        channel: Option<ChannelView>,
+        principal: Option<PrincipalView>,
+        agent: Option<AgentConfigView>,
+        label: String,
+    },
+}
+
+impl SidebarEntry {
+    pub fn channel_id(&self) -> Option<&ChannelId> {
+        match self {
+            Self::Channel(ch) => Some(&ch.id),
+            Self::Direct { channel, .. } => channel.as_ref().map(|c| &c.id),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Channel(ch) => channel_display_name(ch),
+            Self::Direct { label, .. } => label.clone(),
+        }
+    }
+
+    pub fn is_channel(&self) -> bool {
+        matches!(self, Self::Channel(_))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ComposerState {
+    pub text: String,
+    /// Cursor position in Unicode scalar values (`char` index).
+    pub cursor: usize,
+    pub mention_index: usize,
+    pub dismissed_mention: Option<String>,
+}
+
+impl ComposerState {
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        self.text = text.into();
+        self.cursor = self.text.chars().count();
+        self.mention_index = 0;
+        self.dismissed_mention = None;
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.mention_index = 0;
+        self.dismissed_mention = None;
+    }
+
+    pub fn byte_index(&self) -> usize {
+        char_to_byte_idx(&self.text, self.cursor)
+    }
+
+    pub fn insert_char(&mut self, c: char) {
+        let idx = self.byte_index();
+        self.text.insert(idx, c);
+        self.cursor += 1;
+        self.mention_index = 0;
+        self.dismissed_mention = None;
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        let idx = self.byte_index();
+        self.text.insert_str(idx, s);
+        self.cursor += s.chars().count();
+        self.mention_index = 0;
+        self.dismissed_mention = None;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let end = self.byte_index();
+        self.cursor -= 1;
+        let start = self.byte_index();
+        self.text.replace_range(start..end, "");
+        self.mention_index = 0;
+        self.dismissed_mention = None;
+    }
+
+    pub fn delete_forward(&mut self) {
+        let total = self.text.chars().count();
+        if self.cursor >= total {
+            return;
+        }
+        let start = self.byte_index();
+        let end = char_to_byte_idx(&self.text, self.cursor + 1);
+        self.text.replace_range(start..end, "");
+        self.mention_index = 0;
+    }
+
+    pub fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    pub fn move_right(&mut self) {
+        let total = self.text.chars().count();
+        if self.cursor < total {
+            self.cursor += 1;
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.text.chars().count();
+    }
+
+    pub fn kill_to_start(&mut self) {
+        let idx = self.byte_index();
+        self.text.replace_range(0..idx, "");
+        self.cursor = 0;
+    }
+
+    pub fn is_cursor_on_top_line(&self) -> bool {
+        let prefix = &self.text[..self.byte_index()];
+        !prefix.contains('\n')
+    }
+
+    /// Detects an active `@query` mention token ending at the cursor.
+    pub fn active_mention(&self) -> Option<(usize, usize, String)> {
+        let byte_end = self.byte_index();
+        let before = &self.text[..byte_end];
+        let at_pos = before.rfind('@')?;
+        if at_pos > 0 {
+            let prev = before[..at_pos].chars().next_back()?;
+            if prev.is_alphanumeric() || prev == '_' || prev == '-' {
+                return None;
+            }
+        }
+        let query = &before[at_pos + 1..];
+        if query
+            .chars()
+            .any(|c| c.is_whitespace() || !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'))
+        {
+            return None;
+        }
+        let token = before[at_pos..].to_string();
+        if self.dismissed_mention.as_deref() == Some(token.as_str()) {
+            return None;
+        }
+        Some((at_pos, byte_end, query.to_string()))
+    }
+
+    pub fn apply_mention(&mut self, handle: &str) -> bool {
+        let Some((start, end, _)) = self.active_mention() else {
+            return false;
+        };
+        let replacement = format!("@{handle} ");
+        self.text.replace_range(start..end, &replacement);
+        let new_byte_pos = start + replacement.len();
+        self.cursor = self.text[..new_byte_pos].chars().count();
+        self.mention_index = 0;
+        self.dismissed_mention = None;
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginField {
+    Url,
+    Username,
+    Password,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoginModal {
+    pub url: String,
+    pub username: String,
+    pub password: String,
+    pub active_field: LoginField,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+impl LoginModal {
+    pub fn new(default_url: String, default_user: Option<String>) -> Self {
+        let active_field = if default_url.trim().is_empty() {
+            LoginField::Url
+        } else if default_user.as_deref().unwrap_or("").is_empty() {
+            LoginField::Username
+        } else {
+            LoginField::Password
+        };
+        Self {
+            url: default_url,
+            username: default_user.unwrap_or_default(),
+            password: String::new(),
+            active_field,
+            submitting: false,
+            error: None,
+        }
+    }
+
+    pub fn next_field(&mut self) {
+        self.active_field = match self.active_field {
+            LoginField::Url => LoginField::Username,
+            LoginField::Username => LoginField::Password,
+            LoginField::Password => LoginField::Url,
+        };
+    }
+
+    pub fn prev_field(&mut self) {
+        self.active_field = match self.active_field {
+            LoginField::Url => LoginField::Password,
+            LoginField::Username => LoginField::Url,
+            LoginField::Password => LoginField::Username,
+        };
+    }
+
+    pub fn active_value_mut(&mut self) -> &mut String {
+        match self.active_field {
+            LoginField::Url => &mut self.url,
+            LoginField::Username => &mut self.username,
+            LoginField::Password => &mut self.password,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum QuickItem {
+    Channel(ChannelView),
+    Direct {
+        label: String,
+        channel_id: Option<ChannelId>,
+        principal_id: Option<PrincipalId>,
+    },
+    SearchHit(SearchHit),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QuickSwitcherModal {
+    pub query: String,
+    pub hits: Vec<SearchHit>,
+    pub selected: usize,
+    pub searching: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateChannelField {
+    Name,
+    Topic,
+    Private,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateChannelModal {
+    pub name: String,
+    pub topic: String,
+    pub is_private: bool,
+    pub active_field: CreateChannelField,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+impl Default for CreateChannelModal {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            topic: String::new(),
+            is_private: false,
+            active_field: CreateChannelField::Name,
+            submitting: false,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PromptResolveModal {
+    pub prompt_id: PromptId,
+    pub question: String,
+    pub style: PromptStyle,
+    pub options: Vec<PromptOption>,
+    pub allow_comment: bool,
+    pub cursor: usize,
+    pub selected: HashSet<String>,
+    pub comment: String,
+    pub editing_comment: bool,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Modal {
+    Login(LoginModal),
+    QuickSwitcher(QuickSwitcherModal),
+    CreateChannel(CreateChannelModal),
+    PromptResolve(PromptResolveModal),
+    Help,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppState {
+    pub server_url: String,
+    pub me: Option<PrincipalView>,
+    pub connection: ConnectionState,
+
+    pub channels: Vec<ChannelView>,
+    pub agents: Vec<AgentConfigView>,
+    pub principals: Vec<PrincipalView>,
+    pub unread_counts: HashMap<ChannelId, usize>,
+
+    pub selected_channel_id: Option<ChannelId>,
+    pub sidebar_index: usize,
+    pub sidebar_visible: bool,
+    pub user_prefers_sidebar: bool,
+    pub is_compact: bool,
+    pub terminal_width: u16,
+    pub terminal_height: u16,
+
+    pub focus: FocusPane,
+    pub messages: Vec<MessageView>,
+    pub pinned_ids: HashSet<MessageId>,
+    pub pinned_messages: Vec<MessageView>,
+    pub selected_message_idx: Option<usize>,
+    pub scroll_from_bottom: usize,
+
+    pub inspector: Option<InspectorKind>,
+    pub active_thread_root: Option<MessageView>,
+    pub thread_replies: Vec<MessageView>,
+    pub thread_selected_idx: Option<usize>,
+    pub thread_scroll_from_bottom: usize,
+    pub pins_selected_idx: Option<usize>,
+
+    pub composer: ComposerState,
+    pub thread_composer: ComposerState,
+    pub channel_drafts: HashMap<ChannelId, String>,
+    pub thread_drafts: HashMap<MessageId, String>,
+
+    pub editing_message_id: Option<MessageId>,
+    pub pending_delete_id: Option<MessageId>,
+
+    /// Keyed by channel_id (or principal_id) -> (status_text, updated_at)
+    pub activities: HashMap<String, (String, Instant)>,
+    pub status_toast: Option<(String, bool, Instant)>,
+    pub modal: Option<Modal>,
+    pub should_quit: bool,
+
+    /// Layout rects recorded during render for mouse hit testing.
+    pub sidebar_rect: ratatui::layout::Rect,
+    pub timeline_rect: ratatui::layout::Rect,
+    pub inspector_rect: ratatui::layout::Rect,
+    pub composer_rect: ratatui::layout::Rect,
+}
+
+impl AppState {
+    pub fn new(server_url: String) -> Self {
+        Self {
+            server_url,
+            me: None,
+            connection: ConnectionState::Connecting,
+            channels: Vec::new(),
+            agents: Vec::new(),
+            principals: Vec::new(),
+            unread_counts: HashMap::new(),
+            selected_channel_id: None,
+            sidebar_index: 0,
+            sidebar_visible: true,
+            user_prefers_sidebar: true,
+            is_compact: false,
+            terminal_width: 120,
+            terminal_height: 36,
+            focus: FocusPane::Composer,
+            messages: Vec::new(),
+            pinned_ids: HashSet::new(),
+            pinned_messages: Vec::new(),
+            selected_message_idx: None,
+            scroll_from_bottom: 0,
+            inspector: None,
+            active_thread_root: None,
+            thread_replies: Vec::new(),
+            thread_selected_idx: None,
+            thread_scroll_from_bottom: 0,
+            pins_selected_idx: None,
+            composer: ComposerState::default(),
+            thread_composer: ComposerState::default(),
+            channel_drafts: HashMap::new(),
+            thread_drafts: HashMap::new(),
+            editing_message_id: None,
+            pending_delete_id: None,
+            activities: HashMap::new(),
+            status_toast: None,
+            modal: None,
+            should_quit: false,
+            sidebar_rect: ratatui::layout::Rect::default(),
+            timeline_rect: ratatui::layout::Rect::default(),
+            inspector_rect: ratatui::layout::Rect::default(),
+            composer_rect: ratatui::layout::Rect::default(),
+        }
+    }
+
+    pub fn update_terminal_size(&mut self, width: u16, height: u16) {
+        self.terminal_width = width;
+        self.terminal_height = height;
+        if !self.is_compact && width < COMPACT_COLLAPSE_COLS {
+            self.is_compact = true;
+            self.sidebar_visible = false;
+            if self.focus == FocusPane::Sidebar {
+                self.focus = FocusPane::Timeline;
+            }
+        } else if self.is_compact && width >= COMPACT_EXPAND_COLS {
+            self.is_compact = false;
+            self.sidebar_visible = self.user_prefers_sidebar;
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_visible = !self.sidebar_visible;
+        if !self.is_compact {
+            self.user_prefers_sidebar = self.sidebar_visible;
+        }
+        if !self.sidebar_visible && self.focus == FocusPane::Sidebar {
+            self.focus = FocusPane::Timeline;
+        } else if self.sidebar_visible && self.is_compact {
+            self.focus = FocusPane::Sidebar;
+        }
+    }
+
+    pub fn set_toast(&mut self, message: impl Into<String>, is_error: bool) {
+        self.status_toast = Some((message.into(), is_error, Instant::now()));
+    }
+
+    pub fn expire_ephemeral(&mut self) {
+        let now = Instant::now();
+        self.activities
+            .retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(12));
+        if let Some((_, _, ts)) = &self.status_toast {
+            if now.duration_since(*ts) >= Duration::from_secs(4) {
+                self.status_toast = None;
+            }
+        }
+    }
+
+    pub fn selected_channel(&self) -> Option<&ChannelView> {
+        let id = self.selected_channel_id.as_ref()?;
+        self.channels.iter().find(|c| &c.id == id)
+    }
+
+    pub fn sidebar_entries(&self) -> Vec<SidebarEntry> {
+        let mut standard: Vec<ChannelView> = self
+            .channels
+            .iter()
+            .filter(|c| !c.is_archived && matches!(c.kind, ChannelKind::Public | ChannelKind::Private))
+            .cloned()
+            .collect();
+        standard.sort_by(|a, b| {
+            let la = channel_display_name(a);
+            let lb = channel_display_name(b);
+            if la == "general" && lb != "general" {
+                return std::cmp::Ordering::Less;
+            }
+            if lb == "general" && la != "general" {
+                return std::cmp::Ordering::Greater;
+            }
+            channel_sort_rank(a.kind)
+                .cmp(&channel_sort_rank(b.kind))
+                .then_with(|| la.to_lowercase().cmp(&lb.to_lowercase()))
+        });
+
+        let mut direct: Vec<SidebarEntry> = Vec::new();
+        let mut covered_agents: HashSet<PrincipalId> = HashSet::new();
+
+        for ch in self
+            .channels
+            .iter()
+            .filter(|c| !c.is_archived && matches!(c.kind, ChannelKind::Dm | ChannelKind::GroupDm))
+        {
+            let peer = self.resolve_dm_peer(ch);
+            let agent = peer
+                .as_ref()
+                .and_then(|p| self.agents.iter().find(|a| a.principal.id == p.id))
+                .cloned();
+            if let Some(ref a) = agent {
+                covered_agents.insert(a.principal.id.clone());
+            }
+            let label = peer
+                .as_ref()
+                .map(|p| format!("@{}", p.handle))
+                .unwrap_or_else(|| channel_display_name(ch));
+            direct.push(SidebarEntry::Direct {
+                channel: Some(ch.clone()),
+                principal: peer,
+                agent,
+                label,
+            });
+        }
+
+        for agent in &self.agents {
+            if !covered_agents.contains(&agent.principal.id) {
+                direct.push(SidebarEntry::Direct {
+                    channel: None,
+                    principal: Some(agent.principal.clone()),
+                    agent: Some(agent.clone()),
+                    label: format!("@{}", agent.principal.handle),
+                });
+            }
+        }
+
+        direct.sort_by(|a, b| a.label().to_lowercase().cmp(&b.label().to_lowercase()));
+
+        let mut all: Vec<SidebarEntry> = standard.into_iter().map(SidebarEntry::Channel).collect();
+        all.extend(direct);
+        all
+    }
+
+    pub fn sync_sidebar_index_to_channel(&mut self) {
+        let Some(selected) = self.selected_channel_id.as_ref() else {
+            return;
+        };
+        let entries = self.sidebar_entries();
+        if let Some(idx) = entries
+            .iter()
+            .position(|e| e.channel_id() == Some(selected))
+        {
+            self.sidebar_index = idx;
+        }
+    }
+
+    pub fn resolve_dm_peer(&self, channel: &ChannelView) -> Option<PrincipalView> {
+        if channel.kind != ChannelKind::Dm {
+            return None;
+        }
+        let raw = channel.name.as_deref()?;
+        let clean = raw.strip_prefix('@').unwrap_or(raw);
+        self.principals
+            .iter()
+            .find(|p| p.handle.eq_ignore_ascii_case(clean))
+            .cloned()
+            .or_else(|| {
+                self.agents
+                    .iter()
+                    .find(|a| a.principal.handle.eq_ignore_ascii_case(clean))
+                    .map(|a| a.principal.clone())
+            })
+    }
+
+    pub fn mention_candidates(&self, query: &str) -> Vec<PrincipalView> {
+        let needle = query.trim().to_lowercase();
+        let mut seen = HashSet::new();
+        let mut all = Vec::new();
+        for a in &self.agents {
+            if seen.insert(a.principal.id.clone()) {
+                all.push(a.principal.clone());
+            }
+        }
+        for p in &self.principals {
+            if p.kind != PrincipalKind::System && seen.insert(p.id.clone()) {
+                all.push(p.clone());
+            }
+        }
+        for m in &self.messages {
+            if m.author.kind != PrincipalKind::System && seen.insert(m.author.id.clone()) {
+                all.push(m.author.clone());
+            }
+        }
+        all.retain(|p| {
+            if needle.is_empty() {
+                return true;
+            }
+            p.handle.to_lowercase().contains(&needle)
+                || p.display_name.to_lowercase().contains(&needle)
+        });
+        all.sort_by(|a, b| {
+            let a_prefix = a.handle.to_lowercase().starts_with(&needle);
+            let b_prefix = b.handle.to_lowercase().starts_with(&needle);
+            b_prefix
+                .cmp(&a_prefix)
+                .then_with(|| a.handle.to_lowercase().cmp(&b.handle.to_lowercase()))
+        });
+        all.truncate(6);
+        all
+    }
+
+    pub fn active_composer(&self) -> &ComposerState {
+        if self.focus == FocusPane::InspectorComposer {
+            &self.thread_composer
+        } else {
+            &self.composer
+        }
+    }
+
+    pub fn active_composer_mut(&mut self) -> &mut ComposerState {
+        if self.focus == FocusPane::InspectorComposer {
+            &mut self.thread_composer
+        } else {
+            &mut self.composer
+        }
+    }
+
+    pub fn save_current_draft(&mut self) {
+        if let Some(ch_id) = self.selected_channel_id.clone() {
+            self.channel_drafts.insert(ch_id, self.composer.text.clone());
+        }
+        if let Some(root_id) = self.active_thread_root.as_ref().map(|m| m.id.clone()) {
+            self.thread_drafts
+                .insert(root_id, self.thread_composer.text.clone());
+        }
+    }
+
+    pub fn restore_channel_draft(&mut self, channel_id: &ChannelId) {
+        let draft = self
+            .channel_drafts
+            .get(channel_id)
+            .cloned()
+            .unwrap_or_default();
+        self.composer.set_text(draft);
+    }
+
+    pub fn restore_thread_draft(&mut self, root_id: &MessageId) {
+        let draft = self.thread_drafts.get(root_id).cloned().unwrap_or_default();
+        self.thread_composer.set_text(draft);
+    }
+
+    pub fn thread_messages(&self) -> Vec<&MessageView> {
+        let mut out = Vec::new();
+        if let Some(ref root) = self.active_thread_root {
+            out.push(root);
+        }
+        out.extend(self.thread_replies.iter());
+        out
+    }
+
+    pub fn selected_message(&self) -> Option<&MessageView> {
+        match self.focus {
+            FocusPane::Inspector | FocusPane::InspectorComposer => match self.inspector {
+                Some(InspectorKind::Thread) => {
+                    let list = self.thread_messages();
+                    let idx = self.thread_selected_idx?;
+                    list.get(idx).copied()
+                }
+                Some(InspectorKind::Pins) => {
+                    let idx = self.pins_selected_idx?;
+                    self.pinned_messages.get(idx)
+                }
+                None => None,
+            },
+            _ => {
+                let idx = self.selected_message_idx?;
+                self.messages.get(idx)
+            }
+        }
+    }
+
+    pub fn quick_switcher_items(&self) -> Vec<QuickItem> {
+        let Some(Modal::QuickSwitcher(ref qs)) = self.modal else {
+            return Vec::new();
+        };
+        let needle = qs.query.trim().to_lowercase();
+        let mut out = Vec::new();
+        for entry in self.sidebar_entries() {
+            match entry {
+                SidebarEntry::Channel(ch) => {
+                    let name = channel_display_name(&ch);
+                    if needle.is_empty()
+                        || name.to_lowercase().contains(&needle)
+                        || ch.topic.to_lowercase().contains(&needle)
+                    {
+                        out.push(QuickItem::Channel(ch));
+                    }
+                }
+                SidebarEntry::Direct {
+                    channel,
+                    principal,
+                    label,
+                    ..
+                } => {
+                    if needle.is_empty() || label.to_lowercase().contains(&needle) {
+                        out.push(QuickItem::Direct {
+                            label,
+                            channel_id: channel.map(|c| c.id),
+                            principal_id: principal.map(|p| p.id),
+                        });
+                    }
+                }
+            }
+        }
+        for hit in &qs.hits {
+            out.push(QuickItem::SearchHit(hit.clone()));
+        }
+        out
+    }
+
+    pub fn active_channel_activity(&self) -> Option<String> {
+        let selected_id = self.selected_channel_id.as_ref()?.to_string();
+        if let Some((status, _)) = self.activities.get(&selected_id) {
+            if !status.trim().is_empty() {
+                return Some(status.clone());
+            }
+        }
+        None
+    }
+
+    pub fn apply_activity(&mut self, principal_id: &PrincipalId, channel_id: &ChannelId, status: Option<String>) {
+        let key = channel_id.to_string();
+        match status.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            Some(text) => {
+                let actor = self
+                    .handle_for_principal(principal_id)
+                    .map(|h| format!("@{h}"))
+                    .unwrap_or_else(|| "Agent".to_string());
+                let formatted = if text.contains(" is ") || text.starts_with('@') {
+                    text
+                } else {
+                    format!("{actor} is {text}")
+                };
+                self.activities.insert(key, (formatted, Instant::now()));
+            }
+            None => {
+                self.activities.remove(&key);
+            }
+        }
+    }
+
+    pub fn handle_for_principal(&self, id: &PrincipalId) -> Option<String> {
+        if let Some(ref me) = self.me {
+            if &me.id == id {
+                return Some(me.handle.clone());
+            }
+        }
+        if let Some(a) = self.agents.iter().find(|a| &a.principal.id == id) {
+            return Some(a.principal.handle.clone());
+        }
+        if let Some(p) = self.principals.iter().find(|p| &p.id == id) {
+            return Some(p.handle.clone());
+        }
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| &m.author.id == id)
+            .map(|m| m.author.handle.clone())
+    }
+
+    pub fn apply_event(&mut self, event: EventEnvelope) {
+        match event.event_type.as_str() {
+            "message.created" | "message.updated" => {
+                if let Ok(msg) = serde_json::from_value::<MessageView>(event.payload) {
+                    let is_new = event.event_type == "message.created";
+                    self.upsert_message(msg, is_new);
+                }
+            }
+            "message.deleted" => {
+                let message_id = event
+                    .payload
+                    .get("message_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                if let Some(mid) = message_id {
+                    self.delete_message_by_id(&mid);
+                }
+            }
+            "channel.created" => {
+                if let Ok(ch) = serde_json::from_value::<ChannelView>(event.payload) {
+                    if let Some(existing) = self.channels.iter_mut().find(|c| c.id == ch.id) {
+                        *existing = ch;
+                    } else {
+                        self.channels.push(ch);
+                    }
+                }
+            }
+            "prompt.resolved" => {
+                if let Ok(prompt) = serde_json::from_value::<InteractivePromptView>(event.payload) {
+                    self.apply_prompt_resolved(prompt);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn upsert_message(&mut self, msg: MessageView, is_new: bool) {
+        let selected_ch = self.selected_channel_id.as_ref();
+
+        if is_new && msg.thread_root_id.is_none() {
+            let is_mine = self.me.as_ref().map(|m| m.id == msg.author.id).unwrap_or(false);
+            if !is_mine && selected_ch != Some(&msg.channel_id) {
+                *self.unread_counts.entry(msg.channel_id.clone()).or_insert(0) += 1;
+            }
+        }
+
+        // Update active thread replies or root
+        if let Some(ref root_id) = msg.thread_root_id {
+            if let Some(parent) = self.messages.iter_mut().find(|m| &m.id == root_id) {
+                if is_new {
+                    parent.reply_count += 1;
+                    parent.last_reply_at = Some(msg.created_at);
+                }
+            }
+            if let Some(ref mut root) = self.active_thread_root {
+                if &root.id == root_id {
+                    if let Some(existing) = self.thread_replies.iter_mut().find(|r| r.id == msg.id)
+                    {
+                        *existing = msg.clone();
+                    } else {
+                        self.thread_replies.push(msg.clone());
+                        self.thread_replies.sort_by_key(|m| (m.created_at, m.id.to_string()));
+                    }
+                    if is_new {
+                        root.reply_count = self.thread_replies.len() as i64;
+                        root.last_reply_at = Some(msg.created_at);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Top-level message in current channel
+        if selected_ch == Some(&msg.channel_id) {
+            if let Some(existing) = self.messages.iter_mut().find(|m| m.id == msg.id) {
+                *existing = msg.clone();
+            } else {
+                self.messages.push(msg.clone());
+                self.messages.sort_by_key(|m| (m.created_at, m.id.to_string()));
+            }
+        }
+
+        if let Some(ref mut root) = self.active_thread_root {
+            if root.id == msg.id {
+                *root = msg.clone();
+            }
+        }
+
+        if let Some(pin) = self.pinned_messages.iter_mut().find(|m| m.id == msg.id) {
+            *pin = msg;
+        }
+    }
+
+    pub fn delete_message_by_id(&mut self, message_id: &str) {
+        self.messages.retain(|m| m.id.as_str() != message_id);
+        self.thread_replies.retain(|m| m.id.as_str() != message_id);
+        self.pinned_messages.retain(|m| m.id.as_str() != message_id);
+        self.pinned_ids.retain(|id| id.as_str() != message_id);
+        if self
+            .active_thread_root
+            .as_ref()
+            .map(|r| r.id.as_str() == message_id)
+            .unwrap_or(false)
+        {
+            self.active_thread_root = None;
+            self.thread_replies.clear();
+            if self.inspector == Some(InspectorKind::Thread) {
+                self.inspector = None;
+                self.focus = FocusPane::Timeline;
+            }
+        }
+        if let Some(idx) = self.selected_message_idx {
+            if self.messages.is_empty() {
+                self.selected_message_idx = None;
+            } else if idx >= self.messages.len() {
+                self.selected_message_idx = Some(self.messages.len() - 1);
+            }
+        }
+        if self
+            .pending_delete_id
+            .as_ref()
+            .map(|id| id.as_str() == message_id)
+            .unwrap_or(false)
+        {
+            self.pending_delete_id = None;
+        }
+    }
+
+    pub fn apply_prompt_resolved(&mut self, prompt: InteractivePromptView) {
+        let Some(resolution) = prompt.resolution else {
+            return;
+        };
+        let update_blocks = |blocks: &mut [MessageBlock]| {
+            for block in blocks.iter_mut() {
+                if let MessageBlock::InteractivePrompt {
+                    prompt_id,
+                    resolution: slot,
+                    ..
+                } = block
+                {
+                    if *prompt_id == prompt.id {
+                        *slot = Some(resolution.clone());
+                    }
+                }
+            }
+        };
+        for m in &mut self.messages {
+            if m.id == prompt.message_id {
+                update_blocks(&mut m.blocks);
+            }
+        }
+        for m in &mut self.thread_replies {
+            if m.id == prompt.message_id {
+                update_blocks(&mut m.blocks);
+            }
+        }
+        if let Some(ref mut root) = self.active_thread_root {
+            if root.id == prompt.message_id {
+                update_blocks(&mut root.blocks);
+            }
+        }
+    }
+}
+
+pub fn channel_display_name(ch: &ChannelView) -> String {
+    ch.name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            let raw = ch.id.as_str();
+            format!("channel-{}", &raw[..raw.len().min(6)])
+        })
+}
+
+pub fn channel_sort_rank(kind: ChannelKind) -> u8 {
+    match kind {
+        ChannelKind::Public => 0,
+        ChannelKind::Private => 1,
+        ChannelKind::Dm => 2,
+        ChannelKind::GroupDm => 3,
+    }
+}
+
+pub fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+pub fn format_timestamp_hm(millis: i64) -> String {
+    if millis <= 0 {
+        return "--:--".to_string();
+    }
+    let secs = millis / 1000;
+    // Compute local HH:MM using POSIX libc localtime_r via minimal offset or UTC fallback.
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(secs);
+    let local_offset = local_utc_offset_secs();
+    let local_secs = secs + local_offset;
+    let now_local = now_secs + local_offset;
+
+    let day_secs = local_secs.rem_euclid(86_400);
+    let hour = day_secs / 3600;
+    let minute = (day_secs % 3600) / 60;
+
+    let msg_day = local_secs.div_euclid(86_400);
+    let today_day = now_local.div_euclid(86_400);
+
+    if msg_day == today_day {
+        format!("{hour:02}:{minute:02}")
+    } else if msg_day + 1 == today_day {
+        format!("Yesterday {hour:02}:{minute:02}")
+    } else {
+        let (y, m, d) = civil_from_days(msg_day);
+        format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if (bytes as f64) < MB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB)
+    }
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+#[cfg(unix)]
+fn local_utc_offset_secs() -> i64 {
+    // Query local timezone offset cleanly via std/env fallback without unsafe libc bindings.
+    // On macOS/Linux, `date +%z` is cached once per process so timestamps match the user's clock.
+    use std::sync::OnceLock;
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        let output = std::process::Command::new("date").arg("+%z").output().ok();
+        let Some(out) = output else { return 0 };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let trimmed = text.trim();
+        if trimmed.len() == 5 {
+            let sign: i64 = if trimmed.starts_with('-') { -1 } else { 1 };
+            let hh: i64 = trimmed[1..3].parse().unwrap_or(0);
+            let mm: i64 = trimmed[3..5].parse().unwrap_or(0);
+            return sign * (hh * 3600 + mm * 60);
+        }
+        0
+    })
+}
+
+#[cfg(not(unix))]
+fn local_utc_offset_secs() -> i64 {
+    0
+}

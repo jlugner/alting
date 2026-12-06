@@ -1,0 +1,1491 @@
+use crate::tui::state::{
+    channel_display_name, format_bytes, format_timestamp_hm, AppState, ComposerState,
+    ConnectionState, CreateChannelField, FocusPane, InspectorKind, LoginField, Modal, QuickItem,
+    SidebarEntry, INSPECTOR_OVERLAY_COLS,
+};
+use alting_protocol::{
+    ChannelKind, ChecklistStatus, MessageBlock, MessageView, PrincipalKind, TraceStatus,
+};
+use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
+    Frame,
+};
+use unicode_width::UnicodeWidthStr;
+
+// Minimalist ANSI-adaptive palette (Color::Reset canvas inherits Omarchy/Ghostty transparency & theme).
+const FG_PRIMARY: Color = Color::Reset;
+const FG_MUTED: Color = Color::DarkGray;
+const ACCENT: Color = Color::Cyan;
+const ACCENT_SOFT: Color = Color::Blue;
+const BOT_COLOR: Color = Color::Magenta;
+const OK_COLOR: Color = Color::Green;
+const WARN_COLOR: Color = Color::Yellow;
+const ERR_COLOR: Color = Color::Red;
+
+pub fn draw(frame: &mut Frame, state: &mut AppState) {
+    let area = frame.area();
+    state.update_terminal_size(area.width, area.height);
+
+    // Reserve 1 line at bottom for subtle keybind / toast footer
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(1)])
+        .split(area);
+
+    let main_area = root[0];
+    let footer_area = root[1];
+
+    let show_inline_sidebar = state.sidebar_visible && !state.is_compact;
+    let show_inspector = state.inspector.is_some();
+    let inspector_overlay = show_inspector && area.width < INSPECTOR_OVERLAY_COLS;
+    let show_inline_inspector = show_inspector && !inspector_overlay;
+
+    let mut constraints = Vec::new();
+    if show_inline_sidebar {
+        constraints.push(Constraint::Length(24));
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Min(28));
+    if show_inline_inspector {
+        constraints.push(Constraint::Length(1));
+        constraints.push(Constraint::Length(38.min(area.width / 3 + 6)));
+    }
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(main_area);
+
+    let mut col_idx = 0;
+    if show_inline_sidebar {
+        state.sidebar_rect = cols[col_idx];
+        draw_sidebar(frame, state, cols[col_idx]);
+        draw_vertical_hairline(frame, cols[col_idx + 1]);
+        col_idx += 2;
+    } else {
+        state.sidebar_rect = Rect::default();
+    }
+
+    let center_rect = cols[col_idx];
+    col_idx += 1;
+    draw_center(frame, state, center_rect);
+
+    if show_inline_inspector {
+        draw_vertical_hairline(frame, cols[col_idx]);
+        let insp_rect = cols[col_idx + 1];
+        state.inspector_rect = insp_rect;
+        draw_inspector(frame, state, insp_rect);
+    } else {
+        state.inspector_rect = Rect::default();
+    }
+
+    // Compact overlay sidebar (narrow Hyprland tiling split)
+    if state.is_compact && state.sidebar_visible {
+        let w = 26.min(main_area.width.saturating_sub(4));
+        let overlay = Rect::new(main_area.x, main_area.y, w, main_area.height);
+        frame.render_widget(Clear, overlay);
+        state.sidebar_rect = overlay;
+        let inner = Block::default()
+            .borders(Borders::RIGHT)
+            .border_style(Style::default().fg(FG_MUTED));
+        let content = inner.inner(overlay);
+        frame.render_widget(inner, overlay);
+        draw_sidebar(frame, state, content);
+    }
+
+    // Compact overlay inspector
+    if inspector_overlay {
+        let w = 42.min(main_area.width.saturating_sub(4));
+        let overlay = Rect::new(
+            main_area.x + main_area.width.saturating_sub(w),
+            main_area.y,
+            w,
+            main_area.height,
+        );
+        frame.render_widget(Clear, overlay);
+        state.inspector_rect = overlay;
+        let inner = Block::default()
+            .borders(Borders::LEFT)
+            .border_style(Style::default().fg(FG_MUTED));
+        let content = inner.inner(overlay);
+        frame.render_widget(inner, overlay);
+        draw_inspector(frame, state, content);
+    }
+
+    draw_footer(frame, state, footer_area);
+
+    // Modals always render on top
+    if let Some(modal) = state.modal.clone() {
+        draw_modal(frame, state, &modal, area);
+    }
+}
+
+fn draw_vertical_hairline(frame: &mut Frame, rect: Rect) {
+    let lines: Vec<Line> = (0..rect.height)
+        .map(|_| Line::from(Span::styled("│", Style::default().fg(FG_MUTED))))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), rect);
+}
+
+fn draw_horizontal_hairline(frame: &mut Frame, rect: Rect) {
+    let line = "─".repeat(rect.width as usize);
+    frame.render_widget(
+        Paragraph::new(Span::styled(line, Style::default().fg(FG_MUTED))),
+        rect,
+    );
+}
+
+fn draw_sidebar(frame: &mut Frame, state: &AppState, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2), // Workspace header
+            Constraint::Min(3),    // Channels + Direct
+            Constraint::Length(1), // Profile handle
+        ])
+        .split(area);
+
+    // Workspace header
+    let dot_color = match state.connection {
+        ConnectionState::Connected => OK_COLOR,
+        ConnectionState::Connecting | ConnectionState::Reconnecting => WARN_COLOR,
+        ConnectionState::Disconnected => ERR_COLOR,
+    };
+    let host = state
+        .server_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let header_line = Line::from(vec![
+        Span::raw(" "),
+        Span::styled("● ", Style::default().fg(dot_color)),
+        Span::styled(
+            "alting",
+            Style::default()
+                .fg(FG_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {}", truncate_str(host, area.width.saturating_sub(11) as usize)),
+            Style::default().fg(FG_MUTED),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(vec![header_line, Line::from("")]), chunks[0]);
+
+    // Flat Channels + Direct list
+    let entries = state.sidebar_entries();
+    let is_focused = state.focus == FocusPane::Sidebar;
+    let mut lines: Vec<Line> = Vec::new();
+    let mut shown_channels_hdr = false;
+    let mut shown_direct_hdr = false;
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.is_channel() && !shown_channels_hdr {
+            shown_channels_hdr = true;
+            lines.push(Line::from(Span::styled(
+                " Channels",
+                Style::default().fg(FG_MUTED),
+            )));
+        } else if !entry.is_channel() && !shown_direct_hdr {
+            shown_direct_hdr = true;
+            if shown_channels_hdr {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(Span::styled(
+                " Direct",
+                Style::default().fg(FG_MUTED),
+            )));
+        }
+
+        let is_active_channel = entry.channel_id() == state.selected_channel_id.as_ref()
+            && entry.channel_id().is_some();
+        let is_cursor = is_focused && idx == state.sidebar_index;
+        let unread = entry
+            .channel_id()
+            .and_then(|id| state.unread_counts.get(id).copied())
+            .unwrap_or(0);
+
+        let gutter = if is_cursor {
+            Span::styled("▎", Style::default().fg(ACCENT))
+        } else if is_active_channel {
+            Span::styled("▎", Style::default().fg(FG_PRIMARY))
+        } else {
+            Span::raw(" ")
+        };
+
+        let (prefix, prefix_style) = match entry {
+            SidebarEntry::Channel(ch) => {
+                if ch.kind == ChannelKind::Private {
+                    ("🔒 ", Style::default().fg(FG_MUTED))
+                } else {
+                    ("# ", Style::default().fg(FG_MUTED))
+                }
+            }
+            SidebarEntry::Direct { agent, .. } => {
+                let active = agent.as_ref().map(|a| a.is_active).unwrap_or(true);
+                (
+                    "● ",
+                    Style::default().fg(if active { OK_COLOR } else { FG_MUTED }),
+                )
+            }
+        };
+
+        let badge = if unread > 0 {
+            format!(" {unread}")
+        } else {
+            String::new()
+        };
+
+        let max_label = area
+            .width
+            .saturating_sub(4 + badge.len() as u16)
+            .max(4) as usize;
+        let label = truncate_str(&entry.label(), max_label);
+
+        let mut text_style = Style::default().fg(FG_PRIMARY);
+        if is_active_channel || unread > 0 {
+            text_style = text_style.add_modifier(Modifier::BOLD);
+        }
+        if is_cursor {
+            text_style = text_style.fg(ACCENT).add_modifier(Modifier::BOLD);
+        } else if !is_active_channel && unread == 0 {
+            text_style = Style::default().fg(Color::Gray);
+        }
+
+        let mut spans = vec![gutter, Span::styled(prefix, prefix_style), Span::styled(label, text_style)];
+        if !badge.is_empty() {
+            spans.push(Span::styled(
+                badge,
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    frame.render_widget(Paragraph::new(lines), chunks[1]);
+
+    // Quiet bottom handle
+    let me_text = state
+        .me
+        .as_ref()
+        .map(|m| format!(" @{}", m.handle))
+        .unwrap_or_else(|| " signed out".to_string());
+    frame.render_widget(
+        Paragraph::new(Span::styled(me_text, Style::default().fg(FG_MUTED))),
+        chunks[2],
+    );
+}
+
+fn draw_center(frame: &mut Frame, state: &mut AppState, area: Rect) {
+    let has_activity = state.active_channel_activity().is_some();
+    let has_delete_confirm = state.pending_delete_id.is_some();
+    let composer_lines = state.composer.text.lines().count().clamp(1, 5) as u16;
+    let composer_height = composer_lines + 2;
+
+    let mut constraints = vec![
+        Constraint::Length(1), // Header
+        Constraint::Length(1), // Hairline
+        Constraint::Min(4),    // Timeline
+    ];
+    if has_activity {
+        constraints.push(Constraint::Length(1));
+    }
+    if has_delete_confirm {
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Length(composer_height));
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+
+    draw_channel_header(frame, state, chunks[0]);
+    draw_horizontal_hairline(frame, chunks[1]);
+
+    state.timeline_rect = chunks[2];
+    draw_timeline(frame, state, chunks[2]);
+
+    let mut next_idx = 3;
+    if let Some(activity) = state.active_channel_activity() {
+        let line = Line::from(vec![
+            Span::styled("  ✦ ", Style::default().fg(BOT_COLOR)),
+            Span::styled(activity, Style::default().fg(FG_MUTED)),
+        ]);
+        frame.render_widget(Paragraph::new(line), chunks[next_idx]);
+        next_idx += 1;
+    }
+
+    if has_delete_confirm {
+        let confirm = Line::from(vec![
+            Span::styled(
+                "  Delete selected message? ",
+                Style::default().fg(ERR_COLOR).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("d / Enter confirm  ·  Esc cancel", Style::default().fg(FG_MUTED)),
+        ]);
+        frame.render_widget(Paragraph::new(confirm), chunks[next_idx]);
+        next_idx += 1;
+    }
+
+    let composer_area = chunks[next_idx];
+    state.composer_rect = composer_area;
+    let placeholder = if state.editing_message_id.is_some() {
+        "Edit message (Enter save · Esc cancel)".to_string()
+    } else if let Some(ch) = state.selected_channel() {
+        let prefix = match ch.kind {
+            ChannelKind::Public | ChannelKind::Private => "#",
+            ChannelKind::Dm | ChannelKind::GroupDm => "",
+        };
+        format!("Message {prefix}{}", channel_display_name(ch))
+    } else {
+        "Select a channel…".to_string()
+    };
+
+    draw_composer(
+        frame,
+        &state.composer,
+        &placeholder,
+        state.focus == FocusPane::Composer,
+        state.editing_message_id.is_some(),
+        composer_area,
+    );
+
+    // Floating @mention autocomplete popup above composer
+    if state.focus == FocusPane::Composer {
+        if let Some((_, _, query)) = state.composer.active_mention() {
+            let candidates = state.mention_candidates(&query);
+            if !candidates.is_empty() {
+                draw_mention_popup(frame, &candidates, state.composer.mention_index, composer_area);
+            }
+        }
+    }
+}
+
+fn draw_channel_header(frame: &mut Frame, state: &AppState, area: Rect) {
+    let mut left_spans = vec![Span::raw(" ")];
+    if !state.sidebar_visible {
+        left_spans.push(Span::styled("[☰] ", Style::default().fg(FG_MUTED)));
+    }
+    if let Some(ch) = state.selected_channel() {
+        let (prefix, name) = match ch.kind {
+            ChannelKind::Public => ("# ", channel_display_name(ch)),
+            ChannelKind::Private => ("🔒 ", channel_display_name(ch)),
+            ChannelKind::Dm => (
+                "",
+                state
+                    .resolve_dm_peer(ch)
+                    .map(|p| format!("@{}", p.handle))
+                    .unwrap_or_else(|| channel_display_name(ch)),
+            ),
+            ChannelKind::GroupDm => ("", channel_display_name(ch)),
+        };
+        left_spans.push(Span::styled(prefix, Style::default().fg(FG_MUTED)));
+        left_spans.push(Span::styled(
+            name,
+            Style::default()
+                .fg(FG_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if !ch.topic.is_empty() {
+            left_spans.push(Span::styled(
+                format!("  {}", ch.topic),
+                Style::default().fg(FG_MUTED),
+            ));
+        }
+    } else {
+        left_spans.push(Span::styled("Alting", Style::default().add_modifier(Modifier::BOLD)));
+    }
+
+    let pin_str = if state.pinned_ids.is_empty() {
+        String::new()
+    } else {
+        format!("📌 {}  ", state.pinned_ids.len())
+    };
+    let right_text = format!("{pin_str}{} ", state.connection.label());
+    let right_width = right_text.width() as u16;
+
+    let header_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(10), Constraint::Length(right_width.min(area.width / 2))])
+        .split(area);
+
+    frame.render_widget(Paragraph::new(Line::from(left_spans)), header_chunks[0]);
+
+    let status_color = match state.connection {
+        ConnectionState::Connected => FG_MUTED,
+        ConnectionState::Connecting | ConnectionState::Reconnecting => WARN_COLOR,
+        ConnectionState::Disconnected => ERR_COLOR,
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            right_text,
+            Style::default().fg(status_color),
+        )))
+        .alignment(ratatui::layout::Alignment::Right),
+        header_chunks[1],
+    );
+}
+
+fn draw_timeline(frame: &mut Frame, state: &AppState, area: Rect) {
+    if state.messages.is_empty() {
+        let empty = Paragraph::new(vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  No messages yet. Start typing to say hello.",
+                Style::default().fg(FG_MUTED),
+            )),
+        ]);
+        frame.render_widget(empty, area);
+        return;
+    }
+
+    let me_id = state.me.as_ref().map(|m| m.id.as_str());
+    let content_width = area.width.saturating_sub(4).max(16) as usize;
+    let is_timeline_focused = state.focus == FocusPane::Timeline;
+
+    let mut all_lines: Vec<Line> = Vec::new();
+    let mut selected_range: Option<(usize, usize)> = None;
+
+    for (idx, msg) in state.messages.iter().enumerate() {
+        let prev = idx.checked_sub(1).and_then(|i| state.messages.get(i));
+        let grouped = prev
+            .map(|p| p.author.id == msg.author.id && (msg.created_at - p.created_at).abs() < 300_000)
+            .unwrap_or(false);
+        let is_selected = is_timeline_focused && state.selected_message_idx == Some(idx);
+        let is_pinned = state.pinned_ids.contains(&msg.id);
+
+        if !grouped && idx > 0 {
+            all_lines.push(Line::from(""));
+        }
+
+        let start_line = all_lines.len();
+        render_message_lines(
+            msg,
+            grouped,
+            is_selected,
+            is_pinned,
+            true,
+            me_id,
+            content_width,
+            &mut all_lines,
+        );
+        let end_line = all_lines.len();
+        if is_selected {
+            selected_range = Some((start_line, end_line));
+        }
+    }
+
+    let viewport = area.height as usize;
+    let total = all_lines.len();
+    let mut scroll_y = total.saturating_sub(viewport).saturating_sub(state.scroll_from_bottom);
+
+    if let Some((start, end)) = selected_range {
+        if start < scroll_y {
+            scroll_y = start;
+        } else if end > scroll_y + viewport {
+            scroll_y = end.saturating_sub(viewport);
+        }
+    }
+
+    let paragraph = Paragraph::new(all_lines).scroll((scroll_y.min(u16::MAX as usize) as u16, 0));
+    frame.render_widget(paragraph, area);
+}
+
+fn draw_inspector(frame: &mut Frame, state: &AppState, area: Rect) {
+    let Some(kind) = state.inspector else {
+        return;
+    };
+
+    let composer_lines = state.thread_composer.text.lines().count().clamp(1, 4) as u16;
+    let constraints = if kind == InspectorKind::Thread {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(composer_lines + 2),
+        ]
+    } else {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ]
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+
+    let title = match kind {
+        InspectorKind::Thread => format!(" Thread ({} replies)", state.thread_replies.len()),
+        InspectorKind::Pins => format!(" Pinned ({})", state.pinned_messages.len()),
+    };
+    let header = Line::from(vec![
+        Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled("  Esc", Style::default().fg(FG_MUTED)),
+    ]);
+    frame.render_widget(Paragraph::new(header), chunks[0]);
+    draw_horizontal_hairline(frame, chunks[1]);
+
+    let me_id = state.me.as_ref().map(|m| m.id.as_str());
+    let content_width = chunks[2].width.saturating_sub(4).max(16) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    let mut selected_range: Option<(usize, usize)> = None;
+
+    match kind {
+        InspectorKind::Thread => {
+            let list = state.thread_messages();
+            if list.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  No thread selected.",
+                    Style::default().fg(FG_MUTED),
+                )));
+            } else {
+                for (idx, msg) in list.iter().enumerate() {
+                    if idx == 1 {
+                        lines.push(Line::from(Span::styled(
+                            format!("  ── {} replies ──", state.thread_replies.len()),
+                            Style::default().fg(FG_MUTED),
+                        )));
+                    } else if idx > 1 {
+                        lines.push(Line::from(""));
+                    }
+                    let is_sel =
+                        state.focus == FocusPane::Inspector && state.thread_selected_idx == Some(idx);
+                    let start = lines.len();
+                    render_message_lines(
+                        msg,
+                        false,
+                        is_sel,
+                        state.pinned_ids.contains(&msg.id),
+                        false,
+                        me_id,
+                        content_width,
+                        &mut lines,
+                    );
+                    if is_sel {
+                        selected_range = Some((start, lines.len()));
+                    }
+                }
+            }
+        }
+        InspectorKind::Pins => {
+            if state.pinned_messages.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "  No pinned messages yet.",
+                    Style::default().fg(FG_MUTED),
+                )));
+            } else {
+                for (idx, msg) in state.pinned_messages.iter().enumerate() {
+                    if idx > 0 {
+                        lines.push(Line::from(""));
+                    }
+                    let is_sel =
+                        state.focus == FocusPane::Inspector && state.pins_selected_idx == Some(idx);
+                    let start = lines.len();
+                    render_message_lines(
+                        msg,
+                        false,
+                        is_sel,
+                        true,
+                        true,
+                        me_id,
+                        content_width,
+                        &mut lines,
+                    );
+                    if is_sel {
+                        selected_range = Some((start, lines.len()));
+                    }
+                }
+            }
+        }
+    }
+
+    let viewport = chunks[2].height as usize;
+    let total = lines.len();
+    let mut scroll_y = total
+        .saturating_sub(viewport)
+        .saturating_sub(state.thread_scroll_from_bottom);
+    if let Some((start, end)) = selected_range {
+        if start < scroll_y {
+            scroll_y = start;
+        } else if end > scroll_y + viewport {
+            scroll_y = end.saturating_sub(viewport);
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines).scroll((scroll_y.min(u16::MAX as usize) as u16, 0)),
+        chunks[2],
+    );
+
+    if kind == InspectorKind::Thread {
+        draw_composer(
+            frame,
+            &state.thread_composer,
+            "Reply in thread…",
+            state.focus == FocusPane::InspectorComposer,
+            false,
+            chunks[3],
+        );
+
+        if state.focus == FocusPane::InspectorComposer {
+            if let Some((_, _, query)) = state.thread_composer.active_mention() {
+                let candidates = state.mention_candidates(&query);
+                if !candidates.is_empty() {
+                    draw_mention_popup(
+                        frame,
+                        &candidates,
+                        state.thread_composer.mention_index,
+                        chunks[3],
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_message_lines(
+    msg: &MessageView,
+    grouped: bool,
+    is_selected: bool,
+    is_pinned: bool,
+    show_reply_count: bool,
+    me_id: Option<&str>,
+    max_width: usize,
+    out: &mut Vec<Line<'static>>,
+) {
+    let gutter = if is_selected {
+        Span::styled("▎ ", Style::default().fg(ACCENT))
+    } else {
+        Span::raw("  ")
+    };
+
+    if !grouped {
+        let display = if msg.author.display_name.is_empty() {
+            msg.author.handle.clone()
+        } else {
+            msg.author.display_name.clone()
+        };
+        let author_color = match msg.author.kind {
+            PrincipalKind::Agent => BOT_COLOR,
+            PrincipalKind::System => FG_MUTED,
+            PrincipalKind::Human => FG_PRIMARY,
+        };
+        let mut hdr = vec![
+            gutter.clone(),
+            Span::styled(
+                display,
+                Style::default()
+                    .fg(author_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if msg.author.kind == PrincipalKind::Agent {
+            hdr.push(Span::styled(" BOT", Style::default().fg(FG_MUTED)));
+        }
+        hdr.push(Span::styled(
+            format!("  {}", format_timestamp_hm(msg.created_at)),
+            Style::default().fg(FG_MUTED),
+        ));
+        if msg.edited_at.is_some() {
+            hdr.push(Span::styled(" (edited)", Style::default().fg(FG_MUTED)));
+        }
+        if is_pinned {
+            hdr.push(Span::styled(" 📌", Style::default().fg(WARN_COLOR)));
+        }
+        out.push(Line::from(hdr));
+    }
+
+    if !msg.body.is_empty() {
+        for raw_line in msg.body.lines() {
+            for wrapped in wrap_text(raw_line, max_width) {
+                let mut spans = vec![gutter.clone()];
+                spans.extend(style_inline_markdown(&wrapped));
+                out.push(Line::from(spans));
+            }
+        }
+    }
+
+    for block in &msg.blocks {
+        render_block_lines(block, &gutter, max_width.saturating_sub(2), out);
+    }
+
+    if !msg.reactions.is_empty() {
+        let mut spans = vec![gutter.clone()];
+        for (i, group) in msg.reactions.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw("  "));
+            }
+            let mine = me_id
+                .map(|id| group.principal_ids.iter().any(|p| p.as_str() == id))
+                .unwrap_or(false);
+            let style = if mine {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(FG_MUTED)
+            };
+            spans.push(Span::styled(format!("{} {}", group.emoji, group.count), style));
+        }
+        out.push(Line::from(spans));
+    }
+
+    if show_reply_count && msg.reply_count > 0 {
+        let label = if msg.reply_count == 1 {
+            "↳ 1 reply".to_string()
+        } else {
+            format!("↳ {} replies", msg.reply_count)
+        };
+        out.push(Line::from(vec![
+            gutter,
+            Span::styled(label, Style::default().fg(ACCENT_SOFT)),
+        ]));
+    }
+}
+
+fn render_block_lines(
+    block: &MessageBlock,
+    gutter: &Span<'static>,
+    max_width: usize,
+    out: &mut Vec<Line<'static>>,
+) {
+    let bar = Span::styled("│ ", Style::default().fg(FG_MUTED));
+    match block {
+        MessageBlock::CodeArtifact {
+            title,
+            path,
+            language,
+            content,
+            is_diff,
+            ..
+        } => {
+            let label = title
+                .as_deref()
+                .or(path.as_deref())
+                .or(language.as_deref())
+                .unwrap_or(if *is_diff { "diff" } else { "code" });
+            out.push(Line::from(vec![
+                gutter.clone(),
+                Span::styled("╭ ", Style::default().fg(FG_MUTED)),
+                Span::styled(label.to_string(), Style::default().fg(FG_MUTED)),
+            ]));
+            for line in content.lines().take(24) {
+                let color = if *is_diff {
+                    if line.starts_with('+') && !line.starts_with("+++") {
+                        OK_COLOR
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        ERR_COLOR
+                    } else if line.starts_with("@@") {
+                        ACCENT
+                    } else {
+                        FG_PRIMARY
+                    }
+                } else {
+                    FG_PRIMARY
+                };
+                out.push(Line::from(vec![
+                    gutter.clone(),
+                    bar.clone(),
+                    Span::styled(
+                        truncate_str(line, max_width),
+                        Style::default().fg(color),
+                    ),
+                ]));
+            }
+            let total_lines = content.lines().count();
+            if total_lines > 24 {
+                out.push(Line::from(vec![
+                    gutter.clone(),
+                    bar,
+                    Span::styled(
+                        format!("… {} more lines", total_lines - 24),
+                        Style::default().fg(FG_MUTED),
+                    ),
+                ]));
+            }
+        }
+        MessageBlock::ToolTrace {
+            title,
+            status,
+            steps,
+        } => {
+            let (sym, color) = match status {
+                TraceStatus::Completed => ("✓", OK_COLOR),
+                TraceStatus::Running => ("⟳", ACCENT),
+                TraceStatus::Failed => ("✗", ERR_COLOR),
+            };
+            out.push(Line::from(vec![
+                gutter.clone(),
+                bar.clone(),
+                Span::styled(format!("{sym} "), Style::default().fg(color)),
+                Span::styled(title.clone(), Style::default().fg(FG_PRIMARY)),
+                Span::styled(
+                    format!(" ({} steps)", steps.len()),
+                    Style::default().fg(FG_MUTED),
+                ),
+            ]));
+            for step in steps.iter().take(4) {
+                let dur = step
+                    .duration_ms
+                    .map(|ms| format!(" {ms}ms"))
+                    .unwrap_or_default();
+                out.push(Line::from(vec![
+                    gutter.clone(),
+                    bar.clone(),
+                    Span::styled(
+                        truncate_str(&format!("  {} — {}{dur}", step.name, step.summary), max_width),
+                        Style::default().fg(FG_MUTED),
+                    ),
+                ]));
+            }
+        }
+        MessageBlock::TaskChecklist { title, steps } => {
+            let done = steps
+                .iter()
+                .filter(|s| s.status == ChecklistStatus::Done)
+                .count();
+            let heading = title.as_deref().unwrap_or("Checklist");
+            out.push(Line::from(vec![
+                gutter.clone(),
+                bar.clone(),
+                Span::styled(
+                    format!("{heading} ({done}/{})", steps.len()),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            for item in steps {
+                let (sym, color) = match item.status {
+                    ChecklistStatus::Done => ("[✓]", OK_COLOR),
+                    ChecklistStatus::InProgress => ("[•]", ACCENT),
+                    ChecklistStatus::Pending => ("[ ]", FG_MUTED),
+                    ChecklistStatus::Failed => ("[✗]", ERR_COLOR),
+                };
+                out.push(Line::from(vec![
+                    gutter.clone(),
+                    bar.clone(),
+                    Span::styled(format!("{sym} "), Style::default().fg(color)),
+                    Span::styled(
+                        truncate_str(&item.label, max_width.saturating_sub(4)),
+                        Style::default().fg(if item.status == ChecklistStatus::Done {
+                            FG_MUTED
+                        } else {
+                            FG_PRIMARY
+                        }),
+                    ),
+                ]));
+            }
+        }
+        MessageBlock::InteractivePrompt {
+            question,
+            options,
+            resolution,
+            ..
+        } => {
+            let status_span = if resolution.is_some() {
+                Span::styled("✓ ", Style::default().fg(OK_COLOR))
+            } else {
+                Span::styled("? ", Style::default().fg(ACCENT))
+            };
+            out.push(Line::from(vec![
+                gutter.clone(),
+                bar.clone(),
+                status_span,
+                Span::styled(
+                    truncate_str(question, max_width.saturating_sub(2)),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            if let Some(res) = resolution {
+                let labels: Vec<String> = res
+                    .selected_options
+                    .iter()
+                    .map(|id| {
+                        options
+                            .iter()
+                            .find(|o| &o.id == id)
+                            .map(|o| o.label.clone())
+                            .unwrap_or_else(|| id.clone())
+                    })
+                    .collect();
+                out.push(Line::from(vec![
+                    gutter.clone(),
+                    bar,
+                    Span::styled(
+                        format!("Resolved: {}", labels.join(", ")),
+                        Style::default().fg(OK_COLOR),
+                    ),
+                ]));
+            } else {
+                let opts: Vec<String> = options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| format!("[{}] {}", i + 1, o.label))
+                    .collect();
+                out.push(Line::from(vec![
+                    gutter.clone(),
+                    bar,
+                    Span::styled(
+                        truncate_str(&format!("{}  (press a to resolve)", opts.join("  ")), max_width),
+                        Style::default().fg(ACCENT),
+                    ),
+                ]));
+            }
+        }
+        MessageBlock::AttachmentRef {
+            filename,
+            size_bytes,
+            ..
+        } => {
+            out.push(Line::from(vec![
+                gutter.clone(),
+                bar,
+                Span::styled(
+                    format!("📎 {} ({})  ", filename, format_bytes(*size_bytes)),
+                    Style::default().fg(ACCENT_SOFT),
+                ),
+                Span::styled("press o to open", Style::default().fg(FG_MUTED)),
+            ]));
+        }
+    }
+}
+
+fn draw_composer(
+    frame: &mut Frame,
+    composer: &ComposerState,
+    placeholder: &str,
+    is_focused: bool,
+    is_editing: bool,
+    area: Rect,
+) {
+    let border_color = if is_editing {
+        WARN_COLOR
+    } else if is_focused {
+        ACCENT
+    } else {
+        FG_MUTED
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let text = if composer.text.is_empty() {
+        Paragraph::new(Span::styled(placeholder, Style::default().fg(FG_MUTED)))
+    } else {
+        Paragraph::new(composer.text.as_str()).wrap(Wrap { trim: false })
+    };
+    frame.render_widget(text, inner);
+
+    if is_focused && inner.width > 0 && inner.height > 0 {
+        let prefix = &composer.text[..composer.byte_index()];
+        let lines: Vec<&str> = prefix.split('\n').collect();
+        let row = (lines.len().saturating_sub(1) as u16).min(inner.height.saturating_sub(1));
+        let col = (lines.last().copied().unwrap_or("").width() as u16)
+            .min(inner.width.saturating_sub(1));
+        frame.set_cursor_position((inner.x + col, inner.y + row));
+    }
+}
+
+fn draw_mention_popup(
+    frame: &mut Frame,
+    candidates: &[alting_protocol::PrincipalView],
+    selected: usize,
+    composer_area: Rect,
+) {
+    let height = (candidates.len() as u16) + 2;
+    let width = 34.min(composer_area.width);
+    let y = composer_area.y.saturating_sub(height);
+    let popup = Rect::new(composer_area.x, y, width, height);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(FG_MUTED))
+        .title(Span::styled(" @mention ", Style::default().fg(FG_MUTED)));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let clamped = selected.min(candidates.len().saturating_sub(1));
+    let lines: Vec<Line> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let is_sel = i == clamped;
+            let prefix = if is_sel { "▎" } else { " " };
+            let tag = if p.kind == PrincipalKind::Agent {
+                " BOT"
+            } else {
+                ""
+            };
+            let style = if is_sel {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(FG_PRIMARY)
+            };
+            Line::from(vec![
+                Span::styled(prefix, Style::default().fg(ACCENT)),
+                Span::styled(format!("@{}", p.handle), style),
+                Span::styled(tag, Style::default().fg(FG_MUTED)),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_footer(frame: &mut Frame, state: &AppState, area: Rect) {
+    if let Some((msg, is_error, _)) = &state.status_toast {
+        let color = if *is_error { ERR_COLOR } else { OK_COLOR };
+        frame.render_widget(
+            Paragraph::new(Span::styled(format!(" {msg}"), Style::default().fg(color))),
+            area,
+        );
+        return;
+    }
+
+    let hint = match state.focus {
+        FocusPane::Composer | FocusPane::InspectorComposer => {
+            " INSERT  ·  Enter send  ·  Esc navigate  ·  Ctrl+K jump  ·  Ctrl+B sidebar  ·  Ctrl+C quit"
+        }
+        FocusPane::Sidebar => {
+            " SIDEBAR  ·  j/k move  ·  Enter open  ·  c new channel  ·  l timeline  ·  Ctrl+B hide"
+        }
+        FocusPane::Timeline => {
+            " NORMAL  ·  j/k select  ·  i compose  ·  r thread  ·  1-4 react  ·  p pin  ·  e edit  ·  d del  ·  ? help"
+        }
+        FocusPane::Inspector => {
+            " INSPECTOR  ·  j/k select  ·  i reply  ·  1-4 react  ·  h timeline  ·  Esc close"
+        }
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(hint, Style::default().fg(FG_MUTED))),
+        area,
+    );
+}
+
+fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
+    match modal {
+        Modal::Login(form) => {
+            let rect = centered_rect(52, 13, area);
+            frame.render_widget(Clear, rect);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT))
+                .title(Span::styled(" Sign in to Alting ", Style::default().add_modifier(Modifier::BOLD)));
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+
+            let field_line = |label: &str, value: &str, active: bool| {
+                let marker = if active { "▎" } else { " " };
+                let style = if active {
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(FG_PRIMARY)
+                };
+                Line::from(vec![
+                    Span::styled(marker, Style::default().fg(ACCENT)),
+                    Span::styled(format!("{label:<10}"), Style::default().fg(FG_MUTED)),
+                    Span::styled(value.to_string(), style),
+                ])
+            };
+            let masked = "•".repeat(form.password.chars().count());
+            let mut lines = vec![
+                Line::from(""),
+                field_line("Server", &form.url, form.active_field == LoginField::Url),
+                Line::from(""),
+                field_line("Username", &form.username, form.active_field == LoginField::Username),
+                Line::from(""),
+                field_line("Password", &masked, form.active_field == LoginField::Password),
+                Line::from(""),
+            ];
+            if form.submitting {
+                lines.push(Line::from(Span::styled(" Signing in…", Style::default().fg(ACCENT))));
+            } else if let Some(ref err) = form.error {
+                lines.push(Line::from(Span::styled(
+                    format!(" {err}"),
+                    Style::default().fg(ERR_COLOR),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    " Tab next field  ·  Enter sign in  ·  Esc quit",
+                    Style::default().fg(FG_MUTED),
+                )));
+            }
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+        Modal::QuickSwitcher(qs) => {
+            let rect = centered_rect(64, 18, area);
+            frame.render_widget(Clear, rect);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT))
+                .title(Span::styled(" Jump or Search (Ctrl+K) ", Style::default().add_modifier(Modifier::BOLD)));
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+
+            let items = state.quick_switcher_items();
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(" > ", Style::default().fg(ACCENT)),
+                    Span::raw(qs.query.clone()),
+                    if qs.searching {
+                        Span::styled("  searching…", Style::default().fg(FG_MUTED))
+                    } else {
+                        Span::raw("")
+                    },
+                ]),
+                Line::from(Span::styled(
+                    "─".repeat(inner.width as usize),
+                    Style::default().fg(FG_MUTED),
+                )),
+            ];
+
+            let clamped = qs.selected.min(items.len().saturating_sub(1));
+            for (idx, item) in items.iter().take(inner.height.saturating_sub(3) as usize).enumerate() {
+                let is_sel = idx == clamped;
+                let prefix = if is_sel { "▎" } else { " " };
+                let style = if is_sel {
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(FG_PRIMARY)
+                };
+                match item {
+                    QuickItem::Channel(ch) => {
+                        lines.push(Line::from(vec![
+                            Span::styled(prefix, Style::default().fg(ACCENT)),
+                            Span::styled(format!("# {}", channel_display_name(ch)), style),
+                            Span::styled(
+                                if ch.topic.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("  {}", truncate_str(&ch.topic, 28))
+                                },
+                                Style::default().fg(FG_MUTED),
+                            ),
+                        ]));
+                    }
+                    QuickItem::Direct { label, .. } => {
+                        lines.push(Line::from(vec![
+                            Span::styled(prefix, Style::default().fg(ACCENT)),
+                            Span::styled(label.clone(), style),
+                        ]));
+                    }
+                    QuickItem::SearchHit(hit) => {
+                        let ch = hit.channel_name.as_deref().unwrap_or("msg");
+                        let snippet = truncate_str(
+                            &hit.message.body.replace('\n', " "),
+                            inner.width.saturating_sub(24) as usize,
+                        );
+                        lines.push(Line::from(vec![
+                            Span::styled(prefix, Style::default().fg(ACCENT)),
+                            Span::styled(format!("#{ch} "), Style::default().fg(FG_MUTED)),
+                            Span::styled(format!("@{}: ", hit.message.author.handle), style),
+                            Span::raw(snippet),
+                        ]));
+                    }
+                }
+            }
+
+            if items.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    " No matches",
+                    Style::default().fg(FG_MUTED),
+                )));
+            }
+
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
+        Modal::CreateChannel(form) => {
+            let rect = centered_rect(50, 12, area);
+            frame.render_widget(Clear, rect);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT))
+                .title(Span::styled(" Create Channel ", Style::default().add_modifier(Modifier::BOLD)));
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+
+            let row = |label: &str, val: &str, active: bool| {
+                Line::from(vec![
+                    Span::styled(if active { "▎" } else { " " }, Style::default().fg(ACCENT)),
+                    Span::styled(format!("{label:<10}"), Style::default().fg(FG_MUTED)),
+                    Span::styled(
+                        val.to_string(),
+                        if active {
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(FG_PRIMARY)
+                        },
+                    ),
+                ])
+            };
+            let mut lines = vec![
+                Line::from(""),
+                row("Name", &form.name, form.active_field == CreateChannelField::Name),
+                Line::from(""),
+                row("Topic", &form.topic, form.active_field == CreateChannelField::Topic),
+                Line::from(""),
+                row(
+                    "Private",
+                    if form.is_private { "[x] Yes (Space)" } else { "[ ] No (Space)" },
+                    form.active_field == CreateChannelField::Private,
+                ),
+                Line::from(""),
+            ];
+            if let Some(ref err) = form.error {
+                lines.push(Line::from(Span::styled(format!(" {err}"), Style::default().fg(ERR_COLOR))));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    " Tab next  ·  Enter create  ·  Esc cancel",
+                    Style::default().fg(FG_MUTED),
+                )));
+            }
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
+        Modal::PromptResolve(p) => {
+            let h = (p.options.len() as u16 + 7).min(area.height.saturating_sub(4));
+            let rect = centered_rect(58, h, area);
+            frame.render_widget(Clear, rect);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT))
+                .title(Span::styled(" Resolve Prompt ", Style::default().add_modifier(Modifier::BOLD)));
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!(" {}", p.question),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+            for (idx, opt) in p.options.iter().enumerate() {
+                let is_cur = !p.editing_comment && idx == p.cursor;
+                let checked = p.selected.contains(&opt.id);
+                let marker = if is_cur { "▎" } else { " " };
+                let box_str = if checked { "[x] " } else { "[ ] " };
+                lines.push(Line::from(vec![
+                    Span::styled(marker, Style::default().fg(ACCENT)),
+                    Span::styled(box_str, Style::default().fg(if checked { OK_COLOR } else { FG_MUTED })),
+                    Span::styled(
+                        opt.label.clone(),
+                        if is_cur {
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(FG_PRIMARY)
+                        },
+                    ),
+                ]));
+            }
+            if p.allow_comment {
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    Span::styled(if p.editing_comment { "▎" } else { " " }, Style::default().fg(ACCENT)),
+                    Span::styled("Comment: ", Style::default().fg(FG_MUTED)),
+                    Span::raw(p.comment.clone()),
+                ]));
+            }
+            lines.push(Line::from(""));
+            if let Some(ref err) = p.error {
+                lines.push(Line::from(Span::styled(format!(" {err}"), Style::default().fg(ERR_COLOR))));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    " j/k move  ·  Space toggle  ·  Tab comment  ·  Enter submit  ·  Esc cancel",
+                    Style::default().fg(FG_MUTED),
+                )));
+            }
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+        Modal::Help => {
+            let rect = centered_rect(58, 22, area);
+            frame.render_widget(Clear, rect);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT))
+                .title(Span::styled(" Alting TUI Shortcuts ", Style::default().add_modifier(Modifier::BOLD)));
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+
+            let items = [
+                ("Global", ""),
+                ("  Ctrl+K / /", "Quick switcher & full-text search"),
+                ("  Ctrl+B", "Toggle sidebar (auto-hides < 76 cols)"),
+                ("  Alt+↑ / Alt+↓", "Previous / next channel"),
+                ("  Ctrl+C / q", "Quit cleanly"),
+                ("", ""),
+                ("Navigation (Normal mode — press Esc from composer)", ""),
+                ("  h / j / k / l", "Move across panes & messages"),
+                ("  i / a", "Focus message composer"),
+                ("  r / Enter", "Open thread & reply"),
+                ("  1 2 3 4", "Quick react (👀 ✅ 👍 🚀)"),
+                ("  p / P", "Pin message / toggle Pinned drawer"),
+                ("  e / d", "Edit or delete your message"),
+                ("  a (on prompt)", "Resolve interactive agent prompt"),
+                ("  o", "Download & open attachment"),
+                ("  c", "Create new channel"),
+                ("", ""),
+                ("  Esc / ?", "Close help"),
+            ];
+            let lines: Vec<Line> = items
+                .iter()
+                .map(|(k, v)| {
+                    if v.is_empty() {
+                        Line::from(Span::styled(format!(" {k}"), Style::default().fg(FG_MUTED)))
+                    } else {
+                        Line::from(vec![
+                            Span::styled(format!("{k:<18}"), Style::default().fg(ACCENT)),
+                            Span::raw(*v),
+                        ])
+                    }
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
+    }
+}
+
+fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let w = width.min(area.width.saturating_sub(2)).max(16);
+    let h = height.min(area.height.saturating_sub(2)).max(6);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    Rect::new(x, y, w, h)
+}
+
+fn truncate_str(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if s.width() <= max_cols {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0;
+    for ch in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w + cw + 1 > max_cols {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out
+}
+
+fn wrap_text(line: &str, max_width: usize) -> Vec<String> {
+    if line.is_empty() || max_width == 0 {
+        return vec![String::new()];
+    }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut current_w = 0;
+
+    for word in line.split_inclusive(' ') {
+        let ww = word.width();
+        if current_w > 0 && current_w + ww > max_width {
+            out.push(current.trim_end().to_string());
+            current.clear();
+            current_w = 0;
+        }
+        if ww > max_width && current.is_empty() {
+            for ch in word.chars() {
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if current_w + cw > max_width && !current.is_empty() {
+                    out.push(current);
+                    current = String::new();
+                    current_w = 0;
+                }
+                current.push(ch);
+                current_w += cw;
+            }
+        } else {
+            current.push_str(word);
+            current_w += ww;
+        }
+    }
+    if !current.is_empty() || out.is_empty() {
+        out.push(current.trim_end().to_string());
+    }
+    out
+}
+
+fn style_inline_markdown(text: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+
+    let flush_buf = |buf: &mut String, spans: &mut Vec<Span<'static>>| {
+        if !buf.is_empty() {
+            spans.push(Span::raw(std::mem::take(buf)));
+        }
+    };
+
+    while i < chars.len() {
+        // Inline code: `...`
+        if chars[i] == '`' {
+            if let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '`') {
+                flush_buf(&mut buf, &mut spans);
+                let code: String = chars[i + 1..end].iter().collect();
+                spans.push(Span::styled(code, Style::default().fg(WARN_COLOR)));
+                i = end + 1;
+                continue;
+            }
+        }
+        // Bold: **...**
+        if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
+            if let Some(end) = (i + 2..chars.len().saturating_sub(1))
+                .find(|&j| chars[j] == '*' && chars[j + 1] == '*')
+            {
+                flush_buf(&mut buf, &mut spans);
+                let bold: String = chars[i + 2..end].iter().collect();
+                spans.push(Span::styled(
+                    bold,
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
+                i = end + 2;
+                continue;
+            }
+        }
+        // @mention highlight
+        if chars[i] == '@'
+            && (i == 0 || !chars[i - 1].is_alphanumeric())
+            && i + 1 < chars.len()
+            && (chars[i + 1].is_alphanumeric() || chars[i + 1] == '_')
+        {
+            flush_buf(&mut buf, &mut spans);
+            let mut end = i + 1;
+            while end < chars.len()
+                && (chars[end].is_alphanumeric() || chars[end] == '_' || chars[end] == '-')
+            {
+                end += 1;
+            }
+            let mention: String = chars[i..end].iter().collect();
+            spans.push(Span::styled(
+                mention,
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ));
+            i = end;
+            continue;
+        }
+        buf.push(chars[i]);
+        i += 1;
+    }
+    flush_buf(&mut buf, &mut spans);
+    spans
+}

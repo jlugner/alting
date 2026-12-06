@@ -1,0 +1,2081 @@
+mod state;
+mod ui;
+
+use crate::config::{save_config, CliConfig};
+use alting_core::AltingClient;
+use alting_protocol::{
+    AgentConfigView, ChannelId, ChannelKind, ChannelView, CreateChannelRequest, EventEnvelope,
+    ListMessagesQuery, LoginRequest, MessageBlock, MessageId, MessageView, PrincipalId,
+    PrincipalView, PromptStyle, ResolvePromptRequest, SearchHit, SearchQuery, SendMessageRequest,
+    ServerFrame, UpdateMessageRequest,
+};
+use clap::Args;
+use crossterm::{
+    event::{
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, EventStream, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
+    },
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use futures_util::StreamExt;
+use ratatui::{backend::CrosstermBackend, Terminal};
+use state::{
+    channel_display_name, AppState, ConnectionState, CreateChannelField, CreateChannelModal,
+    FocusPane, InspectorKind, LoginModal, Modal, PromptResolveModal, QuickItem, QuickSwitcherModal,
+    SidebarEntry, QUICK_EMOJIS,
+};
+use std::collections::HashSet;
+use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+
+#[derive(Debug, Args)]
+pub struct TuiArgs {
+    /// Initial channel name or ID to open (defaults to #general)
+    #[arg(long, short = 'c')]
+    pub channel: Option<String>,
+
+    /// Disable mouse wheel and click capture
+    #[arg(long)]
+    pub no_mouse: bool,
+}
+
+enum BackendMsg {
+    AuthRequired(Option<String>),
+    LoggedIn {
+        client: AltingClient,
+        server_url: String,
+        me: PrincipalView,
+    },
+    LoginFailed(String),
+    BootstrapLoaded {
+        me: PrincipalView,
+        channels: Vec<ChannelView>,
+        agents: Vec<AgentConfigView>,
+        principals: Vec<PrincipalView>,
+    },
+    ChannelMessages {
+        channel_id: ChannelId,
+        messages: Vec<MessageView>,
+        pinned_ids: HashSet<MessageId>,
+    },
+    ThreadLoaded {
+        root: MessageView,
+        replies: Vec<MessageView>,
+    },
+    PinsLoaded(Vec<MessageView>),
+    SearchResults {
+        query: String,
+        hits: Vec<SearchHit>,
+    },
+    MessageUpserted(MessageView),
+    MessageDeleted(String),
+    ChannelOpened(ChannelView),
+    PromptResolved(alting_protocol::InteractivePromptView),
+    WsConnection(ConnectionState),
+    WsEvent(EventEnvelope),
+    WsActivity {
+        principal_id: PrincipalId,
+        channel_id: ChannelId,
+        status: Option<String>,
+    },
+    WsResyncNeeded,
+    Toast(String, bool),
+}
+
+struct TerminalGuard {
+    mouse_enabled: bool,
+}
+
+impl TerminalGuard {
+    fn enter(enable_mouse: bool) -> io::Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+        if enable_mouse {
+            execute!(stdout, EnableMouseCapture)?;
+        }
+        Ok(Self {
+            mouse_enabled: enable_mouse,
+        })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        if self.mouse_enabled {
+            let _ = execute!(stdout, DisableMouseCapture);
+        }
+        let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
+    }
+}
+
+pub async fn run_tui(
+    initial_client: AltingClient,
+    server_url: String,
+    has_token: bool,
+    cfg_path: PathBuf,
+    mut cfg: CliConfig,
+    args: TuiArgs,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            io::stdout(),
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
+        default_hook(info);
+    }));
+
+    let _guard = TerminalGuard::enter(!args.no_mouse)?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let mut state = AppState::new(server_url.clone());
+    let mut client = initial_client;
+    let initial_channel = args.channel.clone();
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<BackendMsg>();
+    let (ws_stop_tx, ws_stop_rx) = watch::channel(false);
+    let mut ws_handle: Option<tokio::task::JoinHandle<()>> = None;
+
+    if has_token {
+        spawn_bootstrap(client.clone(), tx.clone());
+        ws_handle = Some(spawn_ws_loop(client.clone(), tx.clone(), ws_stop_rx.clone()));
+    } else {
+        state.connection = ConnectionState::Disconnected;
+        state.modal = Some(Modal::Login(LoginModal::new(
+            server_url.clone(),
+            cfg.username.clone(),
+        )));
+    }
+
+    let mut events = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+
+    loop {
+        state.expire_ephemeral();
+        terminal.draw(|f| ui::draw(f, &mut state))?;
+
+        if state.should_quit {
+            break;
+        }
+
+        tokio::select! {
+            _ = tick.tick() => {}
+            maybe_msg = rx.recv() => {
+                if let Some(msg) = maybe_msg {
+                    handle_backend_msg(
+                        msg,
+                        &mut state,
+                        &mut client,
+                        &tx,
+                        &ws_stop_rx,
+                        &mut ws_handle,
+                        &initial_channel,
+                        &cfg_path,
+                        &mut cfg,
+                    );
+                }
+            }
+            maybe_ev = events.next() => {
+                match maybe_ev {
+                    Some(Ok(Event::Key(key))) => {
+                        handle_key_event(key, &mut state, &client, &tx, &cfg_path, &mut cfg);
+                    }
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        handle_mouse_event(mouse, &mut state, &client, &tx);
+                    }
+                    Some(Ok(Event::Paste(text))) => {
+                        handle_paste_event(&text, &mut state);
+                    }
+                    Some(Ok(Event::Resize(w, h))) => {
+                        state.update_terminal_size(w, h);
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => break,
+                }
+            }
+        }
+    }
+
+    let _ = ws_stop_tx.send(true);
+    if let Some(h) = ws_handle {
+        h.abort();
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_backend_msg(
+    msg: BackendMsg,
+    state: &mut AppState,
+    client: &mut AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+    ws_stop_rx: &watch::Receiver<bool>,
+    ws_handle: &mut Option<tokio::task::JoinHandle<()>>,
+    initial_channel: &Option<String>,
+    cfg_path: &PathBuf,
+    cfg: &mut CliConfig,
+) {
+    match msg {
+        BackendMsg::AuthRequired(reason) => {
+            state.connection = ConnectionState::Disconnected;
+            let mut modal = LoginModal::new(state.server_url.clone(), cfg.username.clone());
+            modal.error = reason;
+            state.modal = Some(Modal::Login(modal));
+        }
+        BackendMsg::LoggedIn {
+            client: new_client,
+            server_url,
+            me,
+        } => {
+            *client = new_client;
+            state.server_url = server_url;
+            state.me = Some(me);
+            state.modal = None;
+            state.connection = ConnectionState::Connecting;
+            state.set_toast("Signed in", false);
+            if let Some(h) = ws_handle.take() {
+                h.abort();
+            }
+            spawn_bootstrap(client.clone(), tx.clone());
+            *ws_handle = Some(spawn_ws_loop(client.clone(), tx.clone(), ws_stop_rx.clone()));
+        }
+        BackendMsg::LoginFailed(err) => {
+            if let Some(Modal::Login(ref mut form)) = state.modal {
+                form.submitting = false;
+                form.error = Some(err);
+            }
+        }
+        BackendMsg::BootstrapLoaded {
+            me,
+            channels,
+            agents,
+            principals,
+        } => {
+            state.me = Some(me);
+            state.channels = channels;
+            state.agents = agents;
+            state.principals = principals;
+
+            if state.selected_channel_id.is_none() {
+                let target = pick_initial_channel(&state.channels, initial_channel.as_deref());
+                if let Some(ch_id) = target {
+                    select_channel_and_load(state, client, tx, ch_id);
+                }
+            } else {
+                state.sync_sidebar_index_to_channel();
+            }
+        }
+        BackendMsg::ChannelMessages {
+            channel_id,
+            messages,
+            pinned_ids,
+        } => {
+            if state.selected_channel_id.as_ref() == Some(&channel_id) {
+                state.messages = messages;
+                state.pinned_ids = pinned_ids;
+                state.scroll_from_bottom = 0;
+                if let Some(idx) = state.selected_message_idx {
+                    if state.messages.is_empty() {
+                        state.selected_message_idx = None;
+                    } else if idx >= state.messages.len() {
+                        state.selected_message_idx = Some(state.messages.len() - 1);
+                    }
+                }
+            }
+        }
+        BackendMsg::ThreadLoaded { root, replies } => {
+            let root_id = root.id.clone();
+            state.active_thread_root = Some(root);
+            state.thread_replies = replies;
+            state.inspector = Some(InspectorKind::Thread);
+            state.thread_scroll_from_bottom = 0;
+            state.restore_thread_draft(&root_id);
+        }
+        BackendMsg::PinsLoaded(pins) => {
+            state.pinned_ids = pins.iter().map(|m| m.id.clone()).collect();
+            state.pinned_messages = pins;
+        }
+        BackendMsg::SearchResults { query, hits } => {
+            if let Some(Modal::QuickSwitcher(ref mut qs)) = state.modal {
+                if qs.query.trim() == query {
+                    qs.hits = hits;
+                    qs.searching = false;
+                }
+            }
+        }
+        BackendMsg::MessageUpserted(m) => {
+            state.upsert_message(m, false);
+        }
+        BackendMsg::MessageDeleted(id) => {
+            state.delete_message_by_id(&id);
+        }
+        BackendMsg::ChannelOpened(ch) => {
+            let ch_id = ch.id.clone();
+            if let Some(existing) = state.channels.iter_mut().find(|c| c.id == ch.id) {
+                *existing = ch;
+            } else {
+                state.channels.push(ch);
+            }
+            if matches!(state.modal, Some(Modal::CreateChannel(_))) {
+                state.modal = None;
+            }
+            select_channel_and_load(state, client, tx, ch_id);
+        }
+        BackendMsg::PromptResolved(prompt) => {
+            state.apply_prompt_resolved(prompt);
+            if matches!(state.modal, Some(Modal::PromptResolve(_))) {
+                state.modal = None;
+            }
+            state.set_toast("Prompt resolved", false);
+        }
+        BackendMsg::WsConnection(conn) => {
+            state.connection = conn;
+        }
+        BackendMsg::WsEvent(ev) => {
+            state.apply_event(ev);
+        }
+        BackendMsg::WsActivity {
+            principal_id,
+            channel_id,
+            status,
+        } => {
+            state.apply_activity(&principal_id, &channel_id, status);
+        }
+        BackendMsg::WsResyncNeeded => {
+            spawn_bootstrap(client.clone(), tx.clone());
+            if let Some(ch_id) = state.selected_channel_id.clone() {
+                spawn_load_channel(client.clone(), ch_id, tx.clone());
+            }
+        }
+        BackendMsg::Toast(msg, is_err) => {
+            if is_err {
+                if let Some(Modal::CreateChannel(ref mut form)) = state.modal {
+                    form.submitting = false;
+                    form.error = Some(msg.clone());
+                } else if let Some(Modal::PromptResolve(ref mut p)) = state.modal {
+                    p.submitting = false;
+                    p.error = Some(msg.clone());
+                }
+            }
+            state.set_toast(msg, is_err);
+        }
+    }
+    let _ = (cfg_path, cfg);
+}
+
+fn handle_key_event(
+    key: KeyEvent,
+    state: &mut AppState,
+    client: &AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+    cfg_path: &PathBuf,
+    cfg: &mut CliConfig,
+) {
+    // Global hard quit
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q'))
+    {
+        state.should_quit = true;
+        return;
+    }
+
+    // Active modal intercepts input first
+    if state.modal.is_some() {
+        handle_modal_key(key, state, client, tx, cfg_path, cfg);
+        return;
+    }
+
+    // Global shortcuts
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
+        state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default()));
+        return;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('b') {
+        state.toggle_sidebar();
+        return;
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Up {
+        cycle_channel(state, client, tx, -1);
+        return;
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Down {
+        cycle_channel(state, client, tx, 1);
+        return;
+    }
+
+    match state.focus {
+        FocusPane::Composer | FocusPane::InspectorComposer => {
+            handle_composer_key(key, state, client, tx);
+        }
+        FocusPane::Sidebar => {
+            handle_sidebar_key(key, state, client, tx);
+        }
+        FocusPane::Timeline => {
+            handle_timeline_key(key, state, client, tx);
+        }
+        FocusPane::Inspector => {
+            handle_inspector_key(key, state, client, tx);
+        }
+    }
+}
+
+fn handle_composer_key(
+    key: KeyEvent,
+    state: &mut AppState,
+    client: &AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+) {
+    let is_thread = state.focus == FocusPane::InspectorComposer;
+    let active_mention = state.active_composer().active_mention();
+    let mention_candidates = active_mention
+        .as_ref()
+        .map(|(_, _, q)| state.mention_candidates(q))
+        .unwrap_or_default();
+    let has_mentions = !mention_candidates.is_empty();
+
+    match key.code {
+        KeyCode::Esc => {
+            if has_mentions {
+                if let Some((start, end, _)) = active_mention {
+                    let token = state.active_composer().text[start..end].to_string();
+                    state.active_composer_mut().dismissed_mention = Some(token);
+                }
+                return;
+            }
+            if state.editing_message_id.is_some() {
+                state.editing_message_id = None;
+                state.composer.clear();
+                state.focus = FocusPane::Timeline;
+                return;
+            }
+            state.focus = if is_thread {
+                if state.thread_selected_idx.is_none() && !state.thread_messages().is_empty() {
+                    state.thread_selected_idx = Some(state.thread_messages().len() - 1);
+                }
+                FocusPane::Inspector
+            } else {
+                if state.selected_message_idx.is_none() && !state.messages.is_empty() {
+                    state.selected_message_idx = Some(state.messages.len() - 1);
+                }
+                FocusPane::Timeline
+            };
+        }
+        KeyCode::Up => {
+            if has_mentions {
+                let len = mention_candidates.len();
+                let c = state.active_composer_mut();
+                c.mention_index = (c.mention_index + len - 1) % len;
+                return;
+            }
+            if state.active_composer().is_cursor_on_top_line() && state.editing_message_id.is_none() {
+                if is_thread {
+                    let count = state.thread_messages().len();
+                    if count > 0 {
+                        state.thread_selected_idx = Some(count - 1);
+                        state.focus = FocusPane::Inspector;
+                    }
+                } else if !state.messages.is_empty() {
+                    state.selected_message_idx = Some(state.messages.len() - 1);
+                    state.focus = FocusPane::Timeline;
+                }
+            }
+        }
+        KeyCode::Down => {
+            if has_mentions {
+                let len = mention_candidates.len();
+                let c = state.active_composer_mut();
+                c.mention_index = (c.mention_index + 1) % len;
+            }
+        }
+        KeyCode::Tab => {
+            if has_mentions {
+                let idx = state.active_composer().mention_index % mention_candidates.len();
+                let handle = mention_candidates[idx].handle.clone();
+                state.active_composer_mut().apply_mention(&handle);
+            }
+        }
+        KeyCode::Enter => {
+            if key.modifiers.contains(KeyModifiers::SHIFT)
+                || key.modifiers.contains(KeyModifiers::ALT)
+            {
+                state.active_composer_mut().insert_char('\n');
+                return;
+            }
+            if has_mentions {
+                let idx = state.active_composer().mention_index % mention_candidates.len();
+                let handle = mention_candidates[idx].handle.clone();
+                state.active_composer_mut().apply_mention(&handle);
+                return;
+            }
+            submit_composer(state, client, tx, is_thread);
+        }
+        KeyCode::Backspace => state.active_composer_mut().backspace(),
+        KeyCode::Delete => state.active_composer_mut().delete_forward(),
+        KeyCode::Left => state.active_composer_mut().move_left(),
+        KeyCode::Right => state.active_composer_mut().move_right(),
+        KeyCode::Home => state.active_composer_mut().move_home(),
+        KeyCode::End => state.active_composer_mut().move_end(),
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.active_composer_mut().kill_to_start();
+        }
+        KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.active_composer_mut().move_home();
+        }
+        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.active_composer_mut().move_end();
+        }
+        KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.active_composer_mut().insert_char('\n');
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.active_composer_mut().insert_char(c);
+        }
+        _ => {}
+    }
+}
+
+fn handle_sidebar_key(
+    key: KeyEvent,
+    state: &mut AppState,
+    client: &AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+) {
+    let entries = state.sidebar_entries();
+    match key.code {
+        KeyCode::Char('q') => state.should_quit = true,
+        KeyCode::Char('?') => state.modal = Some(Modal::Help),
+        KeyCode::Char('/') => state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default())),
+        KeyCode::Char('c') => state.modal = Some(Modal::CreateChannel(CreateChannelModal::default())),
+        KeyCode::Char('j') | KeyCode::Down => {
+            if !entries.is_empty() {
+                state.sidebar_index = (state.sidebar_index + 1).min(entries.len() - 1);
+            }
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            state.sidebar_index = state.sidebar_index.saturating_sub(1);
+        }
+        KeyCode::Enter => {
+            if let Some(entry) = entries.get(state.sidebar_index) {
+                activate_sidebar_entry(entry, state, client, tx);
+            }
+        }
+        KeyCode::Char('l') | KeyCode::Right | KeyCode::Esc => {
+            if state.is_compact {
+                state.sidebar_visible = false;
+            }
+            state.focus = FocusPane::Timeline;
+        }
+        KeyCode::Char('i') => {
+            if state.is_compact {
+                state.sidebar_visible = false;
+            }
+            state.focus = FocusPane::Composer;
+        }
+        _ => {}
+    }
+}
+
+fn handle_timeline_key(
+    key: KeyEvent,
+    state: &mut AppState,
+    client: &AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+) {
+    match key.code {
+        KeyCode::Char('q') => state.should_quit = true,
+        KeyCode::Char('?') => state.modal = Some(Modal::Help),
+        KeyCode::Char('/') => state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default())),
+        KeyCode::Char('c') => state.modal = Some(Modal::CreateChannel(CreateChannelModal::default())),
+        KeyCode::Char('i') => {
+            state.pending_delete_id = None;
+            state.selected_message_idx = None;
+            state.focus = FocusPane::Composer;
+        }
+        KeyCode::Char('h') | KeyCode::Left => {
+            state.pending_delete_id = None;
+            if !state.sidebar_visible {
+                state.sidebar_visible = true;
+            }
+            state.sync_sidebar_index_to_channel();
+            state.focus = FocusPane::Sidebar;
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            if state.inspector.is_some() {
+                state.pending_delete_id = None;
+                state.focus = FocusPane::Inspector;
+            }
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            state.pending_delete_id = None;
+            if state.messages.is_empty() {
+                return;
+            }
+            state.selected_message_idx = match state.selected_message_idx {
+                Some(idx) => Some(idx.saturating_sub(1)),
+                None => Some(state.messages.len() - 1),
+            };
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            state.pending_delete_id = None;
+            if state.messages.is_empty() {
+                state.focus = FocusPane::Composer;
+                return;
+            }
+            match state.selected_message_idx {
+                Some(idx) if idx + 1 < state.messages.len() => {
+                    state.selected_message_idx = Some(idx + 1);
+                }
+                _ => {
+                    state.selected_message_idx = None;
+                    state.scroll_from_bottom = 0;
+                    state.focus = FocusPane::Composer;
+                }
+            }
+        }
+        KeyCode::Char('g') => {
+            if !state.messages.is_empty() {
+                state.selected_message_idx = Some(0);
+            }
+        }
+        KeyCode::Char('G') => {
+            if !state.messages.is_empty() {
+                state.selected_message_idx = Some(state.messages.len() - 1);
+                state.scroll_from_bottom = 0;
+            }
+        }
+        KeyCode::PageUp => {
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(10);
+        }
+        KeyCode::PageDown => {
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(10);
+        }
+        KeyCode::Char('P') => {
+            toggle_pins_drawer(state, client, tx);
+        }
+        KeyCode::Esc => {
+            if state.pending_delete_id.is_some() {
+                state.pending_delete_id = None;
+            } else if state.selected_message_idx.is_some() {
+                state.selected_message_idx = None;
+                state.focus = FocusPane::Composer;
+            } else if state.inspector.is_some() {
+                state.inspector = None;
+                state.active_thread_root = None;
+                state.thread_replies.clear();
+            }
+        }
+        _ => handle_selected_message_action(key, state, client, tx),
+    }
+}
+
+fn handle_inspector_key(
+    key: KeyEvent,
+    state: &mut AppState,
+    client: &AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+) {
+    match key.code {
+        KeyCode::Char('q') => state.should_quit = true,
+        KeyCode::Char('?') => state.modal = Some(Modal::Help),
+        KeyCode::Char('h') | KeyCode::Left => {
+            state.pending_delete_id = None;
+            state.focus = FocusPane::Timeline;
+        }
+        KeyCode::Esc => {
+            state.pending_delete_id = None;
+            state.inspector = None;
+            state.active_thread_root = None;
+            state.thread_replies.clear();
+            state.focus = FocusPane::Timeline;
+        }
+        KeyCode::Char('i') if state.inspector == Some(InspectorKind::Thread) => {
+            state.pending_delete_id = None;
+            state.focus = FocusPane::InspectorComposer;
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            state.pending_delete_id = None;
+            match state.inspector {
+                Some(InspectorKind::Thread) => {
+                    let count = state.thread_messages().len();
+                    if count > 0 {
+                        state.thread_selected_idx = Some(
+                            state
+                                .thread_selected_idx
+                                .map(|i| i.saturating_sub(1))
+                                .unwrap_or(count - 1),
+                        );
+                    }
+                }
+                Some(InspectorKind::Pins) => {
+                    let count = state.pinned_messages.len();
+                    if count > 0 {
+                        state.pins_selected_idx = Some(
+                            state
+                                .pins_selected_idx
+                                .map(|i| i.saturating_sub(1))
+                                .unwrap_or(count - 1),
+                        );
+                    }
+                }
+                None => {}
+            }
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            state.pending_delete_id = None;
+            match state.inspector {
+                Some(InspectorKind::Thread) => {
+                    let count = state.thread_messages().len();
+                    match state.thread_selected_idx {
+                        Some(idx) if idx + 1 < count => state.thread_selected_idx = Some(idx + 1),
+                        _ => {
+                            state.thread_selected_idx = None;
+                            state.focus = FocusPane::InspectorComposer;
+                        }
+                    }
+                }
+                Some(InspectorKind::Pins) => {
+                    let count = state.pinned_messages.len();
+                    if count > 0 {
+                        let next = state
+                            .pins_selected_idx
+                            .map(|i| (i + 1).min(count - 1))
+                            .unwrap_or(0);
+                        state.pins_selected_idx = Some(next);
+                    }
+                }
+                None => {}
+            }
+        }
+        _ => handle_selected_message_action(key, state, client, tx),
+    }
+}
+
+fn handle_selected_message_action(
+    key: KeyEvent,
+    state: &mut AppState,
+    client: &AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+) {
+    let Some(selected) = state.selected_message().cloned() else {
+        return;
+    };
+    let my_id = state.me.as_ref().map(|m| m.id.clone());
+
+    match key.code {
+        KeyCode::Char('r') | KeyCode::Char('t') | KeyCode::Enter => {
+            if state.pending_delete_id.as_ref() == Some(&selected.id) {
+                spawn_delete_message(client.clone(), selected.id.clone(), tx.clone());
+                state.pending_delete_id = None;
+                return;
+            }
+            if state.inspector == Some(InspectorKind::Thread)
+                && state.focus == FocusPane::Inspector
+            {
+                state.focus = FocusPane::InspectorComposer;
+            } else {
+                let root_id = selected
+                    .thread_root_id
+                    .clone()
+                    .unwrap_or_else(|| selected.id.clone());
+                spawn_load_thread(client.clone(), root_id, tx.clone());
+                state.inspector = Some(InspectorKind::Thread);
+                state.focus = FocusPane::InspectorComposer;
+            }
+        }
+        KeyCode::Char('e') => {
+            if my_id.as_ref() == Some(&selected.author.id) {
+                state.pending_delete_id = None;
+                state.editing_message_id = Some(selected.id.clone());
+                state.composer.set_text(selected.body.clone());
+                state.focus = FocusPane::Composer;
+            } else {
+                state.set_toast("You can only edit your own messages", true);
+            }
+        }
+        KeyCode::Char('d') | KeyCode::Backspace => {
+            if my_id.as_ref() != Some(&selected.author.id) {
+                state.set_toast("You can only delete your own messages", true);
+                return;
+            }
+            if state.pending_delete_id.as_ref() == Some(&selected.id) {
+                spawn_delete_message(client.clone(), selected.id.clone(), tx.clone());
+                state.pending_delete_id = None;
+            } else {
+                state.pending_delete_id = Some(selected.id.clone());
+            }
+        }
+        KeyCode::Char('p') => {
+            let currently_pinned = state.pinned_ids.contains(&selected.id);
+            if currently_pinned {
+                state.pinned_ids.remove(&selected.id);
+            } else {
+                state.pinned_ids.insert(selected.id.clone());
+            }
+            spawn_toggle_pin(client.clone(), selected.id.clone(), !currently_pinned, tx.clone());
+        }
+        KeyCode::Char(d @ ('1' | '2' | '3' | '4')) => {
+            let idx = (d as u8 - b'1') as usize;
+            let emoji = QUICK_EMOJIS[idx];
+            let reacted = my_id
+                .as_ref()
+                .map(|me| {
+                    selected
+                        .reactions
+                        .iter()
+                        .any(|r| r.emoji == emoji && r.principal_ids.contains(me))
+                })
+                .unwrap_or(false);
+            spawn_toggle_reaction(
+                client.clone(),
+                selected.id.clone(),
+                emoji.to_string(),
+                !reacted,
+                tx.clone(),
+            );
+        }
+        KeyCode::Char('a') => {
+            // Open InteractivePrompt resolver if the selected message has an unresolved prompt
+            for block in &selected.blocks {
+                if let MessageBlock::InteractivePrompt {
+                    prompt_id,
+                    question,
+                    style,
+                    options,
+                    allow_comment,
+                    resolution,
+                    ..
+                } = block
+                {
+                    if resolution.is_none() && !options.is_empty() {
+                        let mut initial = HashSet::new();
+                        initial.insert(options[0].id.clone());
+                        state.modal = Some(Modal::PromptResolve(PromptResolveModal {
+                            prompt_id: prompt_id.clone(),
+                            question: question.clone(),
+                            style: *style,
+                            options: options.clone(),
+                            allow_comment: *allow_comment,
+                            cursor: 0,
+                            selected: initial,
+                            comment: String::new(),
+                            editing_comment: false,
+                            submitting: false,
+                            error: None,
+                        }));
+                        return;
+                    }
+                }
+            }
+            state.selected_message_idx = None;
+            state.focus = FocusPane::Composer;
+        }
+        KeyCode::Char('o') => {
+            for block in &selected.blocks {
+                if let MessageBlock::AttachmentRef {
+                    attachment_id,
+                    filename,
+                    ..
+                } = block
+                {
+                    spawn_open_attachment(
+                        client.clone(),
+                        attachment_id.to_string(),
+                        filename.clone(),
+                        tx.clone(),
+                    );
+                    state.set_toast(format!("Opening {filename}…"), false);
+                    return;
+                }
+            }
+            state.set_toast("No attachment on selected message", true);
+        }
+        _ => {}
+    }
+}
+
+fn handle_modal_key(
+    key: KeyEvent,
+    state: &mut AppState,
+    client: &AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+    cfg_path: &PathBuf,
+    cfg: &mut CliConfig,
+) {
+    let Some(modal) = state.modal.take() else {
+        return;
+    };
+
+    match modal {
+        Modal::Help => {
+            if !matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
+                state.modal = Some(Modal::Help);
+            }
+        }
+        Modal::Login(mut form) => {
+            if key.code == KeyCode::Esc {
+                state.should_quit = true;
+                return;
+            }
+            if !form.submitting {
+                match key.code {
+                    KeyCode::Tab | KeyCode::Down => form.next_field(),
+                    KeyCode::BackTab | KeyCode::Up => form.prev_field(),
+                    KeyCode::Backspace => {
+                        form.active_value_mut().pop();
+                    }
+                    KeyCode::Enter => {
+                        if form.url.trim().is_empty()
+                            || form.username.trim().is_empty()
+                            || form.password.is_empty()
+                        {
+                            form.error = Some("Enter server URL, username, and password.".to_string());
+                        } else {
+                            form.submitting = true;
+                            form.error = None;
+                            spawn_login(
+                                form.url.trim().to_string(),
+                                form.username.trim().to_string(),
+                                form.password.clone(),
+                                cfg_path.clone(),
+                                cfg.clone(),
+                                tx.clone(),
+                            );
+                        }
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        form.active_value_mut().push(c);
+                    }
+                    _ => {}
+                }
+            }
+            state.modal = Some(Modal::Login(form));
+        }
+        Modal::QuickSwitcher(mut qs) => {
+            if key.code == KeyCode::Esc {
+                return;
+            }
+            let mut should_search = false;
+            match key.code {
+                KeyCode::Down | KeyCode::Tab => {
+                    state.modal = Some(Modal::QuickSwitcher(qs));
+                    let count = state.quick_switcher_items().len();
+                    if let Some(Modal::QuickSwitcher(ref mut m)) = state.modal {
+                        if count > 0 {
+                            m.selected = (m.selected + 1) % count;
+                        }
+                    }
+                    return;
+                }
+                KeyCode::Up | KeyCode::BackTab => {
+                    state.modal = Some(Modal::QuickSwitcher(qs));
+                    let count = state.quick_switcher_items().len();
+                    if let Some(Modal::QuickSwitcher(ref mut m)) = state.modal {
+                        if count > 0 {
+                            m.selected = (m.selected + count - 1) % count;
+                        }
+                    }
+                    return;
+                }
+                KeyCode::Enter => {
+                    state.modal = Some(Modal::QuickSwitcher(qs));
+                    let items = state.quick_switcher_items();
+                    let sel = match &state.modal {
+                        Some(Modal::QuickSwitcher(m)) => m.selected.min(items.len().saturating_sub(1)),
+                        _ => 0,
+                    };
+                    state.modal = None;
+                    if let Some(item) = items.get(sel) {
+                        match item {
+                            QuickItem::Channel(ch) => {
+                                select_channel_and_load(state, client, tx, ch.id.clone());
+                            }
+                            QuickItem::Direct {
+                                channel_id,
+                                principal_id,
+                                ..
+                            } => {
+                                if let Some(cid) = channel_id {
+                                    select_channel_and_load(state, client, tx, cid.clone());
+                                } else if let Some(pid) = principal_id {
+                                    spawn_open_dm(client.clone(), pid.to_string(), tx.clone());
+                                }
+                            }
+                            QuickItem::SearchHit(hit) => {
+                                select_channel_and_load(
+                                    state,
+                                    client,
+                                    tx,
+                                    hit.message.channel_id.clone(),
+                                );
+                                if let Some(ref root) = hit.message.thread_root_id {
+                                    spawn_load_thread(client.clone(), root.clone(), tx.clone());
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                KeyCode::Backspace => {
+                    qs.query.pop();
+                    qs.selected = 0;
+                    should_search = true;
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    qs.query.push(c);
+                    qs.selected = 0;
+                    should_search = true;
+                }
+                _ => {}
+            }
+            if should_search {
+                let q = qs.query.trim().to_string();
+                if q.len() >= 2 {
+                    qs.searching = true;
+                    spawn_search(client.clone(), q, tx.clone());
+                } else {
+                    qs.hits.clear();
+                    qs.searching = false;
+                }
+            }
+            state.modal = Some(Modal::QuickSwitcher(qs));
+        }
+        Modal::CreateChannel(mut form) => {
+            if key.code == KeyCode::Esc {
+                return;
+            }
+            if !form.submitting {
+                match key.code {
+                    KeyCode::Tab | KeyCode::Down => {
+                        form.active_field = match form.active_field {
+                            CreateChannelField::Name => CreateChannelField::Topic,
+                            CreateChannelField::Topic => CreateChannelField::Private,
+                            CreateChannelField::Private => CreateChannelField::Name,
+                        };
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        form.active_field = match form.active_field {
+                            CreateChannelField::Name => CreateChannelField::Private,
+                            CreateChannelField::Topic => CreateChannelField::Name,
+                            CreateChannelField::Private => CreateChannelField::Topic,
+                        };
+                    }
+                    KeyCode::Char(' ') if form.active_field == CreateChannelField::Private => {
+                        form.is_private = !form.is_private;
+                    }
+                    KeyCode::Backspace => match form.active_field {
+                        CreateChannelField::Name => {
+                            form.name.pop();
+                        }
+                        CreateChannelField::Topic => {
+                            form.topic.pop();
+                        }
+                        CreateChannelField::Private => {}
+                    },
+                    KeyCode::Enter => {
+                        let clean = form.name.trim().trim_start_matches('#').to_lowercase();
+                        if clean.is_empty() {
+                            form.error = Some("Channel name is required".to_string());
+                        } else {
+                            form.submitting = true;
+                            form.error = None;
+                            spawn_create_channel(
+                                client.clone(),
+                                clean,
+                                form.is_private,
+                                form.topic.trim().to_string(),
+                                tx.clone(),
+                            );
+                        }
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        match form.active_field {
+                            CreateChannelField::Name => form.name.push(c),
+                            CreateChannelField::Topic => form.topic.push(c),
+                            CreateChannelField::Private => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            state.modal = Some(Modal::CreateChannel(form));
+        }
+        Modal::PromptResolve(mut p) => {
+            if key.code == KeyCode::Esc {
+                return;
+            }
+            if !p.submitting {
+                match key.code {
+                    KeyCode::Tab if p.allow_comment => {
+                        p.editing_comment = !p.editing_comment;
+                    }
+                    KeyCode::Char('j') | KeyCode::Down if !p.editing_comment => {
+                        if !p.options.is_empty() {
+                            p.cursor = (p.cursor + 1) % p.options.len();
+                        }
+                    }
+                    KeyCode::Char('k') | KeyCode::Up if !p.editing_comment => {
+                        if !p.options.is_empty() {
+                            p.cursor = (p.cursor + p.options.len() - 1) % p.options.len();
+                        }
+                    }
+                    KeyCode::Char(' ') if !p.editing_comment => {
+                        if let Some(opt) = p.options.get(p.cursor) {
+                            if p.style == PromptStyle::MultiSelect {
+                                if !p.selected.remove(&opt.id) {
+                                    p.selected.insert(opt.id.clone());
+                                }
+                            } else {
+                                p.selected.clear();
+                                p.selected.insert(opt.id.clone());
+                            }
+                        }
+                    }
+                    KeyCode::Backspace if p.editing_comment => {
+                        p.comment.pop();
+                    }
+                    KeyCode::Char(c)
+                        if p.editing_comment && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        p.comment.push(c);
+                    }
+                    KeyCode::Enter => {
+                        let chosen: Vec<String> = p
+                            .options
+                            .iter()
+                            .filter(|o| p.selected.contains(&o.id))
+                            .map(|o| o.id.clone())
+                            .collect();
+                        if chosen.is_empty() {
+                            p.error = Some("Select at least one option".to_string());
+                        } else {
+                            p.submitting = true;
+                            p.error = None;
+                            let comment = p.comment.trim().to_string();
+                            spawn_resolve_prompt(
+                                client.clone(),
+                                p.prompt_id.clone(),
+                                chosen,
+                                if comment.is_empty() { None } else { Some(comment) },
+                                tx.clone(),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            state.modal = Some(Modal::PromptResolve(p));
+        }
+    }
+}
+
+fn handle_paste_event(raw: &str, state: &mut AppState) {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let single_line = normalized.replace('\n', " ");
+
+    if let Some(modal) = state.modal.as_mut() {
+        match modal {
+            Modal::Login(form) if !form.submitting => {
+                form.active_value_mut().push_str(single_line.trim());
+            }
+            Modal::QuickSwitcher(q) => {
+                q.query.push_str(single_line.trim());
+                q.selected = 0;
+            }
+            Modal::CreateChannel(c) if !c.submitting => match c.active_field {
+                CreateChannelField::Name => c.name.push_str(single_line.trim()),
+                CreateChannelField::Topic => c.topic.push_str(&single_line),
+                CreateChannelField::Private => {}
+            },
+            Modal::PromptResolve(p) if !p.submitting && p.editing_comment => {
+                p.comment.push_str(&single_line);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if state.focus == FocusPane::InspectorComposer
+        || (state.focus == FocusPane::Inspector && state.inspector == Some(InspectorKind::Thread))
+    {
+        state.focus = FocusPane::InspectorComposer;
+        state.thread_composer.insert_str(&normalized);
+    } else {
+        state.focus = FocusPane::Composer;
+        state.composer.insert_str(&normalized);
+    }
+}
+
+fn handle_mouse_event(
+    mouse: MouseEvent,
+    state: &mut AppState,
+    client: &AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+) {
+    if state.modal.is_some() {
+        return;
+    }
+    let col = mouse.column;
+    let row = mouse.row;
+
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            if rect_contains(state.inspector_rect, col, row) {
+                state.thread_scroll_from_bottom = state.thread_scroll_from_bottom.saturating_add(3);
+            } else {
+                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if rect_contains(state.inspector_rect, col, row) {
+                state.thread_scroll_from_bottom = state.thread_scroll_from_bottom.saturating_sub(3);
+            } else {
+                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if rect_contains(state.sidebar_rect, col, row) {
+                // Click in sidebar list (rows start after 2-row header)
+                let rel_y = row.saturating_sub(state.sidebar_rect.y + 2) as usize;
+                if let Some(entry_idx) = map_sidebar_row_to_entry(state, rel_y) {
+                    state.sidebar_index = entry_idx;
+                    let entries = state.sidebar_entries();
+                    if let Some(entry) = entries.get(entry_idx) {
+                        activate_sidebar_entry(entry, state, client, tx);
+                    }
+                }
+            } else if rect_contains(state.composer_rect, col, row) {
+                state.focus = FocusPane::Composer;
+            } else if rect_contains(state.inspector_rect, col, row) {
+                state.focus = FocusPane::Inspector;
+            } else if rect_contains(state.timeline_rect, col, row) {
+                state.focus = FocusPane::Timeline;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn map_sidebar_row_to_entry(state: &AppState, rel_y: usize) -> Option<usize> {
+    let entries = state.sidebar_entries();
+    let mut y = 0usize;
+    let mut shown_ch = false;
+    let mut shown_dm = false;
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.is_channel() && !shown_ch {
+            shown_ch = true;
+            y += 1;
+        } else if !entry.is_channel() && !shown_dm {
+            shown_dm = true;
+            if shown_ch {
+                y += 1;
+            }
+            y += 1;
+        }
+        if y == rel_y {
+            return Some(idx);
+        }
+        y += 1;
+    }
+    None
+}
+
+fn rect_contains(r: ratatui::layout::Rect, col: u16, row: u16) -> bool {
+    r.width > 0 && r.height > 0 && col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
+}
+
+fn activate_sidebar_entry(
+    entry: &SidebarEntry,
+    state: &mut AppState,
+    client: &AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+) {
+    if state.is_compact {
+        state.sidebar_visible = false;
+    }
+    match entry {
+        SidebarEntry::Channel(ch) => {
+            select_channel_and_load(state, client, tx, ch.id.clone());
+        }
+        SidebarEntry::Direct {
+            channel, principal, ..
+        } => {
+            if let Some(ch) = channel {
+                select_channel_and_load(state, client, tx, ch.id.clone());
+            } else if let Some(p) = principal {
+                spawn_open_dm(client.clone(), p.id.to_string(), tx.clone());
+            }
+        }
+    }
+}
+
+fn select_channel_and_load(
+    state: &mut AppState,
+    client: &AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+    channel_id: ChannelId,
+) {
+    state.save_current_draft();
+    state.selected_channel_id = Some(channel_id.clone());
+    state.unread_counts.remove(&channel_id);
+    state.messages.clear();
+    state.selected_message_idx = None;
+    state.scroll_from_bottom = 0;
+    state.editing_message_id = None;
+    state.pending_delete_id = None;
+    state.restore_channel_draft(&channel_id);
+    state.sync_sidebar_index_to_channel();
+    state.focus = FocusPane::Composer;
+    spawn_load_channel(client.clone(), channel_id, tx.clone());
+}
+
+fn cycle_channel(
+    state: &mut AppState,
+    client: &AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+    delta: isize,
+) {
+    let entries = state.sidebar_entries();
+    if entries.is_empty() {
+        return;
+    }
+    let cur = state
+        .selected_channel_id
+        .as_ref()
+        .and_then(|id| entries.iter().position(|e| e.channel_id() == Some(id)))
+        .unwrap_or(state.sidebar_index.min(entries.len() - 1));
+    let next = ((cur as isize + delta).rem_euclid(entries.len() as isize)) as usize;
+    state.sidebar_index = next;
+    activate_sidebar_entry(&entries[next], state, client, tx);
+}
+
+fn toggle_pins_drawer(
+    state: &mut AppState,
+    client: &AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+) {
+    if state.inspector == Some(InspectorKind::Pins) {
+        state.inspector = None;
+        state.focus = FocusPane::Timeline;
+    } else if let Some(ch_id) = state.selected_channel_id.clone() {
+        state.inspector = Some(InspectorKind::Pins);
+        state.pins_selected_idx = Some(0);
+        state.focus = FocusPane::Inspector;
+        spawn_load_pins(client.clone(), ch_id, tx.clone());
+    }
+}
+
+fn submit_composer(
+    state: &mut AppState,
+    client: &AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+    is_thread: bool,
+) {
+    let body = if is_thread {
+        state.thread_composer.text.trim().to_string()
+    } else {
+        state.composer.text.trim().to_string()
+    };
+    if body.is_empty() {
+        return;
+    }
+
+    if !is_thread {
+        if let Some(edit_id) = state.editing_message_id.take() {
+            state.composer.clear();
+            state.focus = FocusPane::Timeline;
+            spawn_edit_message(client.clone(), edit_id, body, tx.clone());
+            return;
+        }
+    }
+
+    let Some(channel_id) = state.selected_channel_id.clone() else {
+        return;
+    };
+    let thread_root_id = if is_thread {
+        state.active_thread_root.as_ref().map(|r| r.id.clone())
+    } else {
+        None
+    };
+
+    if is_thread {
+        state.thread_composer.clear();
+        if let Some(ref root) = thread_root_id {
+            state.thread_drafts.remove(root);
+        }
+    } else {
+        state.composer.clear();
+        state.channel_drafts.remove(&channel_id);
+        state.scroll_from_bottom = 0;
+    }
+
+    spawn_send_message(client.clone(), channel_id, thread_root_id, body, tx.clone());
+}
+
+fn pick_initial_channel(channels: &[ChannelView], preferred: Option<&str>) -> Option<ChannelId> {
+    if let Some(pref) = preferred {
+        let clean = pref.trim().trim_start_matches('#');
+        if let Some(found) = channels.iter().find(|c| {
+            c.id.as_str() == clean || channel_display_name(c).eq_ignore_ascii_case(clean)
+        }) {
+            return Some(found.id.clone());
+        }
+    }
+    channels
+        .iter()
+        .find(|c| !c.is_archived && channel_display_name(c) == "general")
+        .or_else(|| channels.iter().find(|c| !c.is_archived))
+        .map(|c| c.id.clone())
+}
+
+// MARK: - Background Tasks
+
+fn spawn_bootstrap(client: AltingClient, tx: mpsc::UnboundedSender<BackendMsg>) {
+    tokio::spawn(async move {
+        let me = match client.me().await {
+            Ok(res) => res.principal,
+            Err(err) => {
+                let _ = tx.send(BackendMsg::AuthRequired(Some(err.to_string())));
+                return;
+            }
+        };
+        let channels = client
+            .list_channels()
+            .await
+            .map(|r| r.channels)
+            .unwrap_or_default();
+        let agents = client
+            .list_agents()
+            .await
+            .map(|r| r.agents)
+            .unwrap_or_default();
+        let principals = client
+            .list_principals()
+            .await
+            .map(|r| r.principals)
+            .unwrap_or_default();
+
+        let _ = tx.send(BackendMsg::BootstrapLoaded {
+            me,
+            channels,
+            agents,
+            principals,
+        });
+    });
+}
+
+fn spawn_ws_loop(
+    client: AltingClient,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_seq = 0i64;
+        let mut attempt = 0u32;
+
+        loop {
+            if *stop_rx.borrow() {
+                return;
+            }
+            let _ = tx.send(BackendMsg::WsConnection(if attempt == 0 {
+                ConnectionState::Connecting
+            } else {
+                ConnectionState::Reconnecting
+            }));
+
+            match client.connect_ws(last_seq).await {
+                Ok(mut ws) => {
+                    attempt = 0;
+                    let _ = tx.send(BackendMsg::WsConnection(ConnectionState::Connected));
+                    loop {
+                        tokio::select! {
+                            _ = stop_rx.changed() => {
+                                let _ = ws.close().await;
+                                return;
+                            }
+                            frame = ws.next_frame() => {
+                                match frame {
+                                    Ok(Some(ServerFrame::Welcome { head_seq, .. }))
+                                    | Ok(Some(ServerFrame::CaughtUp { head_seq })) => {
+                                        last_seq = last_seq.max(head_seq);
+                                    }
+                                    Ok(Some(ServerFrame::Event { event })) => {
+                                        last_seq = last_seq.max(event.seq);
+                                        let _ = tx.send(BackendMsg::WsEvent(event));
+                                    }
+                                    Ok(Some(ServerFrame::Activity { principal_id, channel_id, status, .. })) => {
+                                        let _ = tx.send(BackendMsg::WsActivity { principal_id, channel_id, status });
+                                    }
+                                    Ok(Some(ServerFrame::ResyncRequired { head_seq })) => {
+                                        last_seq = last_seq.max(head_seq);
+                                        let _ = tx.send(BackendMsg::WsResyncNeeded);
+                                    }
+                                    Ok(Some(_)) => {}
+                                    Ok(None) | Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+
+            let delay_ms = (300u64 << attempt.min(5)).min(10_000);
+            attempt = attempt.saturating_add(1);
+            let _ = tx.send(BackendMsg::WsConnection(ConnectionState::Reconnecting));
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                _ = stop_rx.changed() => return,
+            }
+        }
+    })
+}
+
+fn spawn_load_channel(
+    client: AltingClient,
+    channel_id: ChannelId,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        let msgs = client
+            .list_messages(
+                channel_id.as_str(),
+                &ListMessagesQuery {
+                    limit: Some(80),
+                    before: None,
+                    thread_root_id: None,
+                },
+            )
+            .await;
+        let pins = client
+            .list_pins(channel_id.as_str())
+            .await
+            .map(|r| r.pins.into_iter().map(|m| m.id).collect())
+            .unwrap_or_default();
+        match msgs {
+            Ok(res) => {
+                let _ = tx.send(BackendMsg::ChannelMessages {
+                    channel_id,
+                    messages: res.messages,
+                    pinned_ids: pins,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(format!("Load failed: {err}"), true));
+            }
+        }
+    });
+}
+
+fn spawn_load_thread(
+    client: AltingClient,
+    root_id: MessageId,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        match client.get_thread(&root_id, Some(200)).await {
+            Ok(res) => {
+                let _ = tx.send(BackendMsg::ThreadLoaded {
+                    root: res.root_message,
+                    replies: res.replies,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(format!("Thread failed: {err}"), true));
+            }
+        }
+    });
+}
+
+fn spawn_load_pins(
+    client: AltingClient,
+    channel_id: ChannelId,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        match client.list_pins(channel_id.as_str()).await {
+            Ok(res) => {
+                let _ = tx.send(BackendMsg::PinsLoaded(res.pins));
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(format!("Pins failed: {err}"), true));
+            }
+        }
+    });
+}
+
+fn spawn_send_message(
+    client: AltingClient,
+    channel_id: ChannelId,
+    thread_root_id: Option<MessageId>,
+    body: String,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        match client
+            .send_message(
+                channel_id.as_str(),
+                &SendMessageRequest {
+                    body,
+                    thread_root_id,
+                    client_nonce: Some(ulid::Ulid::new().to_string()),
+                    blocks: Vec::new(),
+                },
+            )
+            .await
+        {
+            Ok(msg) => {
+                let _ = tx.send(BackendMsg::MessageUpserted(msg));
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(format!("Send failed: {err}"), true));
+            }
+        }
+    });
+}
+
+fn spawn_edit_message(
+    client: AltingClient,
+    message_id: MessageId,
+    body: String,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        match client
+            .update_message(
+                &message_id,
+                &UpdateMessageRequest {
+                    body: Some(body),
+                    blocks: None,
+                },
+            )
+            .await
+        {
+            Ok(msg) => {
+                let _ = tx.send(BackendMsg::MessageUpserted(msg));
+                let _ = tx.send(BackendMsg::Toast("Message updated".to_string(), false));
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(format!("Edit failed: {err}"), true));
+            }
+        }
+    });
+}
+
+fn spawn_delete_message(
+    client: AltingClient,
+    message_id: MessageId,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        match client.delete_message(&message_id).await {
+            Ok(()) => {
+                let _ = tx.send(BackendMsg::MessageDeleted(message_id.to_string()));
+                let _ = tx.send(BackendMsg::Toast("Message deleted".to_string(), false));
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(format!("Delete failed: {err}"), true));
+            }
+        }
+    });
+}
+
+fn spawn_toggle_reaction(
+    client: AltingClient,
+    message_id: MessageId,
+    emoji: String,
+    add: bool,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        let res = if add {
+            client.add_reaction(&message_id, &emoji).await
+        } else {
+            client.remove_reaction(&message_id, &emoji).await
+        };
+        match res {
+            Ok(msg) => {
+                let _ = tx.send(BackendMsg::MessageUpserted(msg));
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(format!("Reaction failed: {err}"), true));
+            }
+        }
+    });
+}
+
+fn spawn_toggle_pin(
+    client: AltingClient,
+    message_id: MessageId,
+    pin: bool,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        let res = if pin {
+            client.pin_message(&message_id).await
+        } else {
+            client.unpin_message(&message_id).await
+        };
+        match res {
+            Ok(()) => {
+                let label = if pin { "Pinned message" } else { "Unpinned message" };
+                let _ = tx.send(BackendMsg::Toast(label.to_string(), false));
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(format!("Pin failed: {err}"), true));
+            }
+        }
+    });
+}
+
+fn spawn_open_dm(
+    client: AltingClient,
+    target_principal: String,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        match client.open_dm(&target_principal).await {
+            Ok(ch) => {
+                let _ = tx.send(BackendMsg::ChannelOpened(ch));
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(format!("DM failed: {err}"), true));
+            }
+        }
+    });
+}
+
+fn spawn_create_channel(
+    client: AltingClient,
+    name: String,
+    is_private: bool,
+    topic: String,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        let kind = if is_private {
+            ChannelKind::Private
+        } else {
+            ChannelKind::Public
+        };
+        match client
+            .create_channel(&CreateChannelRequest {
+                name,
+                kind,
+                topic: if topic.is_empty() { None } else { Some(topic) },
+                description: None,
+            })
+            .await
+        {
+            Ok(ch) => {
+                let _ = tx.send(BackendMsg::ChannelOpened(ch));
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(format!("Create failed: {err}"), true));
+            }
+        }
+    });
+}
+
+fn spawn_search(client: AltingClient, query: String, tx: mpsc::UnboundedSender<BackendMsg>) {
+    tokio::spawn(async move {
+        if let Ok(res) = client
+            .search_messages(&SearchQuery {
+                q: query.clone(),
+                channel_id: None,
+                limit: Some(15),
+            })
+            .await
+        {
+            let _ = tx.send(BackendMsg::SearchResults {
+                query,
+                hits: res.hits,
+            });
+        }
+    });
+}
+
+fn spawn_resolve_prompt(
+    client: AltingClient,
+    prompt_id: alting_protocol::PromptId,
+    selected_options: Vec<String>,
+    comment: Option<String>,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        match client
+            .resolve_prompt(
+                &prompt_id,
+                &ResolvePromptRequest {
+                    selected_options,
+                    comment,
+                },
+            )
+            .await
+        {
+            Ok(prompt) => {
+                let _ = tx.send(BackendMsg::PromptResolved(prompt));
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(format!("Prompt failed: {err}"), true));
+            }
+        }
+    });
+}
+
+fn spawn_open_attachment(
+    client: AltingClient,
+    attachment_id: String,
+    filename: String,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        match client.download_attachment(&attachment_id).await {
+            Ok(bytes) => {
+                let dir = std::env::temp_dir().join("alting-tui");
+                let _ = std::fs::create_dir_all(&dir);
+                let safe_name = std::path::Path::new(&filename)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("attachment");
+                let path = dir.join(format!("{attachment_id}-{safe_name}"));
+                if let Err(err) = std::fs::write(&path, bytes) {
+                    let _ = tx.send(BackendMsg::Toast(format!("Write failed: {err}"), true));
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                let opener = "open";
+                #[cfg(not(target_os = "macos"))]
+                let opener = "xdg-open";
+                let _ = std::process::Command::new(opener).arg(&path).spawn();
+                let _ = tx.send(BackendMsg::Toast(format!("Opened {safe_name}"), false));
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(format!("Download failed: {err}"), true));
+            }
+        }
+    });
+}
+
+fn spawn_login(
+    url: String,
+    username: String,
+    password: String,
+    cfg_path: PathBuf,
+    mut cfg: CliConfig,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        let client = match AltingClient::new(&url, None) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = tx.send(BackendMsg::LoginFailed(err.to_string()));
+                return;
+            }
+        };
+        match client
+            .login(&LoginRequest {
+                username,
+                password,
+                token_name: Some("alting-tui".to_string()),
+            })
+            .await
+        {
+            Ok(res) => {
+                cfg.url = Some(url.clone());
+                cfg.username = Some(res.principal.handle.clone());
+                cfg.token = Some(res.token.clone());
+                let _ = save_config(&cfg_path, &cfg);
+                let authed = client.with_token(res.token);
+                let _ = tx.send(BackendMsg::LoggedIn {
+                    client: authed,
+                    server_url: url,
+                    me: res.principal,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::LoginFailed(err.to_string()));
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alting_protocol::{
+        AgentInvokePolicy, AgentReadScope, ChecklistItem, ChecklistStatus, MessageBlock,
+        PrincipalKind, ReactionGroup,
+    };
+    use ratatui::backend::TestBackend;
+
+    fn sample_state() -> AppState {
+        let mut state = AppState::new("https://alting.example.com".to_string());
+        let human = PrincipalView {
+            id: PrincipalId::new_human(),
+            kind: PrincipalKind::Human,
+            handle: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            avatar_url: None,
+            bio: String::new(),
+            owner_human_id: None,
+            created_at: 1_796_500_000_000,
+        };
+        let bot = PrincipalView {
+            id: PrincipalId::new_agent(),
+            kind: PrincipalKind::Agent,
+            handle: "agy".to_string(),
+            display_name: "Orchestrator".to_string(),
+            avatar_url: None,
+            bio: String::new(),
+            owner_human_id: Some(human.id.clone()),
+            created_at: 1_796_500_000_000,
+        };
+        let general = ChannelView {
+            id: ChannelId::new(),
+            kind: ChannelKind::Public,
+            name: Some("general".to_string()),
+            topic: "Omarchy TUI testing".to_string(),
+            description: String::new(),
+            is_archived: false,
+            is_member: true,
+            created_by: human.id.clone(),
+            created_at: 1_796_500_000_000,
+        };
+
+        state.me = Some(human.clone());
+        state.connection = ConnectionState::Connected;
+        state.selected_channel_id = Some(general.id.clone());
+        state.channels = vec![general.clone()];
+        state.agents = vec![AgentConfigView {
+            principal: bot.clone(),
+            owner_human_id: human.id.clone(),
+            description: "Builder".to_string(),
+            read_scope: AgentReadScope::AllPublic,
+            invoke_policy: AgentInvokePolicy::Everyone,
+            max_auto_turns: 4,
+            is_active: true,
+        }];
+        state.principals = vec![human.clone(), bot.clone()];
+        state.messages = vec![
+            MessageView {
+                id: MessageId::new(),
+                channel_id: general.id.clone(),
+                thread_root_id: None,
+                author: human.clone(),
+                client_nonce: None,
+                body: "Hey @agy how is the **TUI** looking?".to_string(),
+                blocks: vec![],
+                reactions: vec![ReactionGroup {
+                    emoji: "🚀".to_string(),
+                    count: 1,
+                    principal_ids: vec![human.id.clone()],
+                }],
+                reply_count: 2,
+                last_reply_at: Some(1_796_500_060_000),
+                edited_at: None,
+                created_at: 1_796_500_010_000,
+            },
+            MessageView {
+                id: MessageId::new(),
+                channel_id: general.id,
+                thread_root_id: None,
+                author: bot,
+                client_nonce: None,
+                body: "Crisp and ready for `Omarchy`!".to_string(),
+                blocks: vec![MessageBlock::TaskChecklist {
+                    title: Some("Checklist".to_string()),
+                    steps: vec![ChecklistItem {
+                        id: "1".to_string(),
+                        label: "Render cleanly in Ghostty".to_string(),
+                        status: ChecklistStatus::Done,
+                    }],
+                }],
+                reactions: vec![],
+                reply_count: 0,
+                last_reply_at: None,
+                edited_at: None,
+                created_at: 1_796_500_020_000,
+            },
+        ];
+        state
+    }
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn tui_renders_wide_and_auto_collapses_sidebar_on_narrow_tile() {
+        let mut state = sample_state();
+        let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let wide = buffer_text(&term);
+        assert!(wide.contains("Channels"));
+        assert!(wide.contains("# general"));
+        assert!(wide.contains("@agy"));
+        assert!(wide.contains("Render cleanly in Ghostty"));
+        assert!(state.sidebar_visible && !state.is_compact);
+
+        // Shrink below 76 columns -> sidebar auto-collapses for narrow Hyprland tile!
+        let mut narrow_term = Terminal::new(TestBackend::new(66, 24)).unwrap();
+        narrow_term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let narrow = buffer_text(&narrow_term);
+        assert!(state.is_compact && !state.sidebar_visible);
+        assert!(narrow.contains("[☰] # general"));
+
+        // Widen back >= 82 -> sidebar auto-restores!
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        assert!(!state.is_compact && state.sidebar_visible);
+    }
+
+    #[test]
+    fn composer_mention_detection_and_completion() {
+        let mut state = sample_state();
+        state.composer.set_text("hello @ag");
+        let active = state.composer.active_mention().expect("active mention");
+        assert_eq!(active.2, "ag");
+        let candidates = state.mention_candidates(&active.2);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].handle, "agy");
+        assert!(state.composer.apply_mention("agy"));
+        assert_eq!(state.composer.text, "hello @agy ");
+    }
+
+    #[test]
+    fn tui_renders_help_and_quick_switcher_modals() {
+        let mut state = sample_state();
+        state.modal = Some(Modal::Help);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        assert!(buffer_text(&term).contains("Alting TUI Shortcuts"));
+
+        state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal {
+            query: "gen".to_string(),
+            ..Default::default()
+        }));
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let qs_text = buffer_text(&term);
+        assert!(qs_text.contains("Jump or Search"));
+        assert!(qs_text.contains("# general"));
+    }
+}
