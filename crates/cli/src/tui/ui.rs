@@ -215,20 +215,30 @@ fn draw_sidebar(frame: &mut Frame, state: &AppState, area: Rect) {
             Span::raw(" ")
         };
 
-        let (prefix, prefix_style) = match entry {
+        let (prefix, prefix_style, active_color) = match entry {
             SidebarEntry::Channel(ch) => {
                 if ch.kind == ChannelKind::Private {
-                    ("🔒 ", Style::default().fg(FG_MUTED))
+                    ("🔒 ", Style::default().fg(FG_MUTED), ACCENT)
                 } else {
-                    ("# ", Style::default().fg(FG_MUTED))
+                    ("# ", Style::default().fg(FG_MUTED), ACCENT)
                 }
             }
-            SidebarEntry::Direct { agent, .. } => {
-                let active = agent.as_ref().map(|a| a.is_active).unwrap_or(true);
-                (
-                    "● ",
-                    Style::default().fg(if active { OK_COLOR } else { FG_MUTED }),
-                )
+            SidebarEntry::Direct { agent, principal, .. } => {
+                let is_bot = agent.is_some()
+                    || principal
+                        .as_ref()
+                        .map(|p| p.kind == PrincipalKind::Agent)
+                        .unwrap_or(false);
+                if is_bot {
+                    let active = agent.as_ref().map(|a| a.is_active).unwrap_or(true);
+                    (
+                        "✦ ",
+                        Style::default().fg(if active { BOT_COLOR } else { FG_MUTED }),
+                        BOT_COLOR,
+                    )
+                } else {
+                    ("● ", Style::default().fg(ACCENT_SOFT), ACCENT_SOFT)
+                }
             }
         };
 
@@ -245,11 +255,13 @@ fn draw_sidebar(frame: &mut Frame, state: &AppState, area: Rect) {
         let label = truncate_str(&entry.label(), max_label);
 
         let mut text_style = Style::default().fg(FG_PRIMARY);
-        if is_active_channel || unread > 0 {
+        if is_active_channel {
+            text_style = Style::default().fg(active_color).add_modifier(Modifier::BOLD);
+        } else if unread > 0 {
             text_style = text_style.add_modifier(Modifier::BOLD);
         }
         if is_cursor {
-            text_style = text_style.fg(ACCENT).add_modifier(Modifier::BOLD);
+            text_style = Style::default().fg(active_color).add_modifier(Modifier::BOLD);
         } else if !is_active_channel && unread == 0 {
             text_style = Style::default().fg(Color::Gray);
         }
@@ -267,13 +279,13 @@ fn draw_sidebar(frame: &mut Frame, state: &AppState, area: Rect) {
     frame.render_widget(Paragraph::new(lines), chunks[1]);
 
     // Quiet bottom handle
-    let me_text = state
+    let (me_text, me_color) = state
         .me
         .as_ref()
-        .map(|m| format!(" @{}", m.handle))
-        .unwrap_or_else(|| " signed out".to_string());
+        .map(|m| (format!(" @{}", m.handle), OK_COLOR))
+        .unwrap_or_else(|| (" signed out".to_string(), FG_MUTED));
     frame.render_widget(
-        Paragraph::new(Span::styled(me_text, Style::default().fg(FG_MUTED))),
+        Paragraph::new(Span::styled(me_text, Style::default().fg(me_color))),
         chunks[2],
     );
 }
@@ -370,25 +382,34 @@ fn draw_channel_header(frame: &mut Frame, state: &AppState, area: Rect) {
         left_spans.push(Span::styled("[☰] ", Style::default().fg(FG_MUTED)));
     }
     if let Some(ch) = state.selected_channel() {
-        let (prefix, name) = match ch.kind {
-            ChannelKind::Public => ("# ", channel_display_name(ch)),
-            ChannelKind::Private => ("🔒 ", channel_display_name(ch)),
-            ChannelKind::Dm => (
-                "",
-                state
-                    .resolve_dm_peer(ch)
-                    .map(|p| format!("@{}", p.handle))
-                    .unwrap_or_else(|| channel_display_name(ch)),
-            ),
-            ChannelKind::GroupDm => ("", channel_display_name(ch)),
+        let (prefix, name, title_color, is_bot_dm) = match ch.kind {
+            ChannelKind::Public => ("# ", channel_display_name(ch), ACCENT, false),
+            ChannelKind::Private => ("🔒 ", channel_display_name(ch), ACCENT, false),
+            ChannelKind::Dm => {
+                if let Some(peer) = state.resolve_dm_peer(ch) {
+                    let is_bot = peer.kind == PrincipalKind::Agent;
+                    (
+                        "@",
+                        peer.handle,
+                        if is_bot { BOT_COLOR } else { ACCENT_SOFT },
+                        is_bot,
+                    )
+                } else {
+                    ("", channel_display_name(ch), ACCENT_SOFT, false)
+                }
+            }
+            ChannelKind::GroupDm => ("", channel_display_name(ch), ACCENT_SOFT, false),
         };
         left_spans.push(Span::styled(prefix, Style::default().fg(FG_MUTED)));
         left_spans.push(Span::styled(
             name,
             Style::default()
-                .fg(FG_PRIMARY)
+                .fg(title_color)
                 .add_modifier(Modifier::BOLD),
         ));
+        if is_bot_dm {
+            left_spans.push(Span::styled("  BOT", Style::default().fg(FG_MUTED)));
+        }
         if !ch.topic.is_empty() {
             left_spans.push(Span::styled(
                 format!("  {}", ch.topic),
@@ -396,7 +417,10 @@ fn draw_channel_header(frame: &mut Frame, state: &AppState, area: Rect) {
             ));
         }
     } else {
-        left_spans.push(Span::styled("Alting", Style::default().add_modifier(Modifier::BOLD)));
+        left_spans.push(Span::styled(
+            "Alting",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
     }
 
     let pin_str = if state.pinned_ids.is_empty() {
@@ -443,7 +467,7 @@ fn draw_timeline(frame: &mut Frame, state: &AppState, area: Rect) {
     }
 
     let me_id = state.me.as_ref().map(|m| m.id.as_str());
-    let content_width = area.width.saturating_sub(4).max(16) as usize;
+    let content_width = area.width.saturating_sub(6).max(16) as usize;
     let is_timeline_focused = state.focus == FocusPane::Timeline;
 
     let mut all_lines: Vec<Line> = Vec::new();
@@ -672,10 +696,12 @@ fn render_message_lines(
         } else {
             msg.author.display_name.clone()
         };
+        let is_self = me_id == Some(msg.author.id.as_str());
         let author_color = match msg.author.kind {
             PrincipalKind::Agent => BOT_COLOR,
             PrincipalKind::System => FG_MUTED,
-            PrincipalKind::Human => FG_PRIMARY,
+            PrincipalKind::Human if is_self => OK_COLOR,
+            PrincipalKind::Human => ACCENT_SOFT,
         };
         let mut hdr = vec![
             gutter.clone(),

@@ -137,6 +137,15 @@ enum Command {
         /// Invite link (`https://<server>/join/<code>`) or raw invite code
         invite: String,
     },
+    /// Update the `alting` CLI + TUI binary to the latest GitHub release
+    Update {
+        /// Specific release tag to install (e.g. v0.1.6); defaults to latest
+        #[arg(long)]
+        version: Option<String>,
+        /// Build from source with Cargo instead of downloading a release binary
+        #[arg(long)]
+        from_source: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -619,8 +628,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let join_client = AltingClient::new(&resolved_url, None)?;
             tui::run_tui(join_client, resolved_url, false, cfg_path, cfg, tui_args).await?;
         }
+        Command::Update {
+            version,
+            from_source,
+        } => {
+            run_self_update(version.as_deref(), from_source)?;
+        }
     }
 
+    Ok(())
+}
+
+fn run_self_update(
+    version: Option<&str>,
+    from_source: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local/bin")))
+        .ok_or("could not determine install directory")?;
+
+    let mut script_args = vec![
+        "--dir".to_string(),
+        exe_dir.to_string_lossy().to_string(),
+    ];
+    if let Some(tag) = version {
+        script_args.push("--version".to_string());
+        script_args.push(tag.to_string());
+    }
+    if from_source {
+        script_args.push("--from-source".to_string());
+    }
+
+    let installer_url =
+        "https://raw.githubusercontent.com/jlugner/alting/main/scripts/install.sh";
+    let status = std::process::Command::new("bash")
+        .arg("-c")
+        .arg("curl -fsSL \"$1\" | bash -s -- \"${@:2}\"")
+        .arg("alting-update")
+        .arg(installer_url)
+        .args(&script_args)
+        .status()?;
+    if !status.success() {
+        return Err(format!("update failed with status {status}").into());
+    }
     Ok(())
 }
 

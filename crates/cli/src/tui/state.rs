@@ -607,7 +607,8 @@ impl AppState {
         });
 
         let mut direct: Vec<SidebarEntry> = Vec::new();
-        let mut covered_agents: HashSet<PrincipalId> = HashSet::new();
+        let mut covered_principals: HashSet<PrincipalId> = HashSet::new();
+        let me_id = self.me.as_ref().map(|m| &m.id);
 
         for ch in self
             .channels
@@ -619,8 +620,11 @@ impl AppState {
                 .as_ref()
                 .and_then(|p| self.agents.iter().find(|a| a.principal.id == p.id))
                 .cloned();
+            if let Some(ref p) = peer {
+                covered_principals.insert(p.id.clone());
+            }
             if let Some(ref a) = agent {
-                covered_agents.insert(a.principal.id.clone());
+                covered_principals.insert(a.principal.id.clone());
             }
             let label = peer
                 .as_ref()
@@ -635,12 +639,28 @@ impl AppState {
         }
 
         for agent in &self.agents {
-            if !covered_agents.contains(&agent.principal.id) {
+            if !covered_principals.contains(&agent.principal.id) {
+                covered_principals.insert(agent.principal.id.clone());
                 direct.push(SidebarEntry::Direct {
                     channel: None,
                     principal: Some(agent.principal.clone()),
                     agent: Some(agent.clone()),
                     label: format!("@{}", agent.principal.handle),
+                });
+            }
+        }
+
+        for person in &self.principals {
+            if person.kind == PrincipalKind::Human
+                && me_id != Some(&person.id)
+                && !covered_principals.contains(&person.id)
+            {
+                covered_principals.insert(person.id.clone());
+                direct.push(SidebarEntry::Direct {
+                    channel: None,
+                    principal: Some(person.clone()),
+                    agent: None,
+                    label: format!("@{}", person.handle),
                 });
             }
         }
