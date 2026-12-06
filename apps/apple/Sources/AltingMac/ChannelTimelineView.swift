@@ -12,7 +12,7 @@ struct ChannelTimelineView: View {
     @State private var pendingAttachments: [PendingAttachment] = []
     @State private var isDropTargeted = false
     @State private var showInvitePopover = false
-    @State private var customPrincipalId = ""
+    @State private var isCreatingWorkspaceInvite = false
     @State private var inviteStatusMessage: String?
     @State private var selectedMentionIndex = 0
     @State private var dismissedMentionToken: String?
@@ -238,21 +238,53 @@ struct ChannelTimelineView: View {
     }
 
     private func invitePopoverContent(_ channel: FfiChannel) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let people = workspace.principals
+            .filter { $0.kind == .human && $0.id != workspace.currentPrincipal?.id }
+            .sorted { $0.handle.localizedCaseInsensitiveCompare($1.handle) == .orderedAscending }
+
+        return VStack(alignment: .leading, spacing: 10) {
             Text("Invite to #\(AltingFormatters.channelDisplayName(channel))")
-                .font(.headline)
+                .font(.system(size: 13.5, weight: .semibold))
+
+            if !people.isEmpty {
+                Text("People")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                ForEach(people, id: \.id) { person in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(person.displayName.isEmpty ? "@\(person.handle)" : person.displayName)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .lineLimit(1)
+                            Text("@\(person.handle)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button("Add") {
+                            invitePrincipal(person.id, label: "@\(person.handle)", channelId: channel.id)
+                        }
+                        .buttonStyle(AltingSecondaryButtonStyle(compact: true))
+                    }
+                }
+
+                AltingHairline()
+            }
 
             if !workspace.agents.isEmpty {
                 Text("Bots & Agents")
-                    .font(.caption.weight(.semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
 
                 ForEach(workspace.agents, id: \.principal.id) { agent in
-                    HStack {
+                    HStack(spacing: 8) {
                         Text("@\(agent.principal.handle)")
-                            .font(.callout)
+                            .font(.system(size: 12.5))
+                            .lineLimit(1)
                         Spacer()
-                        Button("Invite") {
+                        Button("Add") {
                             invitePrincipal(agent.principal.id, label: "@\(agent.principal.handle)", channelId: channel.id)
                         }
                         .buttonStyle(AltingSecondaryButtonStyle(compact: true))
@@ -262,30 +294,51 @@ struct ChannelTimelineView: View {
                 AltingHairline()
             }
 
-            Text("Invite by Principal ID")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Invite someone new to workspace")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
 
-            HStack(spacing: 8) {
-                AltingTextInput(prompt: "usr_... or agt_...", text: $customPrincipalId)
-                Button("Add") {
-                    let trimmed = customPrincipalId.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { return }
-                    invitePrincipal(trimmed, label: trimmed, channelId: channel.id)
-                    customPrincipalId = ""
+                Button {
+                    copyWorkspaceInviteLink()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isCreatingWorkspaceInvite ? "hourglass" : "link.badge.plus")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Text(isCreatingWorkspaceInvite ? "Generating link…" : "Copy Workspace Invite Link")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(AltingPrimaryButtonStyle(compact: true))
-                .disabled(customPrincipalId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(isCreatingWorkspaceInvite)
             }
 
             if let inviteStatusMessage {
                 Text(inviteStatusMessage)
-                    .font(.caption)
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
             }
         }
         .padding(14)
-        .frame(width: 300)
+        .frame(width: 296)
+    }
+
+    private func copyWorkspaceInviteLink() {
+        isCreatingWorkspaceInvite = true
+        inviteStatusMessage = nil
+        Task {
+            do {
+                let code = try await workspace.createInvite(maxUses: nil, expiresInHours: 72)
+                let link = AltingFormatters.inviteLink(serverUrl: workspace.server.url, code: code)
+                AltingFormatters.copyToClipboard(link)
+                inviteStatusMessage = "Copied invite link (valid 72h)"
+            } catch {
+                inviteStatusMessage = AltingFormatters.errorMessage(error)
+            }
+            isCreatingWorkspaceInvite = false
+        }
     }
 
     private func messageList(_ channel: FfiChannel) -> some View {

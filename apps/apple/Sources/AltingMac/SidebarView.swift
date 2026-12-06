@@ -260,8 +260,8 @@ struct SidebarView: View {
                 .padding(.horizontal, 6)
 
             PopoverActionRow(
-                systemImage: isCreatingInvite ? "hourglass" : (lastInviteCode == nil ? "person.badge.plus" : "checkmark"),
-                title: lastInviteCode.map { "Copied invite \($0)" } ?? "Copy Invite Code",
+                systemImage: isCreatingInvite ? "hourglass" : (lastInviteCode == nil ? "link.badge.plus" : "checkmark"),
+                title: lastInviteCode == nil ? "Copy Invite Link" : "Copied Invite Link",
                 isDisabled: isCreatingInvite,
                 action: generateInviteCode
             )
@@ -396,8 +396,9 @@ struct SidebarView: View {
         Task {
             do {
                 let code = try await workspace.createInvite(maxUses: nil, expiresInHours: 72)
-                AltingFormatters.copyToClipboard(code)
-                lastInviteCode = code
+                let link = AltingFormatters.inviteLink(serverUrl: workspace.server.url, code: code)
+                AltingFormatters.copyToClipboard(link)
+                lastInviteCode = link
             } catch {
                 inviteError = AltingFormatters.errorMessage(error)
             }

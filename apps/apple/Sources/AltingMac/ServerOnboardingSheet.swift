@@ -42,12 +42,18 @@ struct ServerOnboardingSheet: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 AltingField("Server URL") {
-                    AltingTextInput(prompt: "http://127.0.0.1:8080", text: $serverUrl)
+                    AltingTextInput(prompt: "https://... or paste invite link", text: $serverUrl)
+                        .onChange(of: serverUrl) { _, newValue in
+                            applyInviteLinkIfPresent(newValue)
+                        }
                 }
 
                 if mode == .joinInvite {
                     AltingField("Invite Code") {
-                        AltingTextInput(prompt: "inv_...", text: $inviteCode)
+                        AltingTextInput(prompt: "alt_inv_... or paste invite link", text: $inviteCode)
+                            .onChange(of: inviteCode) { _, newValue in
+                                applyInviteLinkIfPresent(newValue)
+                            }
                     }
                 }
 
@@ -120,6 +126,20 @@ struct ServerOnboardingSheet: View {
         let hasPass = !password.isEmpty
         let hasInvite = mode != .joinInvite || !inviteCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return hasUrl && hasUser && hasPass && hasInvite
+    }
+
+    private func applyInviteLinkIfPresent(_ raw: String) {
+        guard let parsed = AltingFormatters.parseInviteLink(raw) else { return }
+        if serverUrl != parsed.serverUrl {
+            serverUrl = parsed.serverUrl
+        }
+        if inviteCode != parsed.inviteCode {
+            inviteCode = parsed.inviteCode
+        }
+        if mode != .joinInvite {
+            mode = .joinInvite
+        }
+        errorMessage = nil
     }
 
     private func submit() {

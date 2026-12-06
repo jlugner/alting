@@ -643,6 +643,46 @@ enum AltingFormatters {
         pasteboard.setString(text, forType: .string)
     }
 
+    static func inviteLink(serverUrl: String, code: String) -> String {
+        let base = serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        let cleanCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(base)/join/\(cleanCode)"
+    }
+
+    static func parseInviteLink(_ raw: String) -> (serverUrl: String, inviteCode: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed), let scheme = components.scheme?.lowercased() else {
+            return nil
+        }
+        if scheme == "http" || scheme == "https" {
+            guard let host = components.host, !host.isEmpty else { return nil }
+            var origin = "\(scheme)://\(host)"
+            if let port = components.port {
+                origin += ":\(port)"
+            }
+            let segments = components.path.split(separator: "/").map(String.init)
+            if segments.count >= 2 && segments[0].lowercased() == "join" && !segments[1].isEmpty {
+                return (origin, segments[1])
+            }
+            if let code = components.queryItems?.first(where: { ($0.name == "invite" || $0.name == "code") && !($0.value ?? "").isEmpty })?.value {
+                return (origin, code)
+            }
+            return nil
+        }
+        if scheme == "alting" {
+            let server = components.queryItems?.first(where: { $0.name == "server" || $0.name == "url" })?.value?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+            let code = components.queryItems?.first(where: { $0.name == "invite" || $0.name == "code" })?.value?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let server, !server.isEmpty, let code, !code.isEmpty {
+                return (server, code)
+            }
+        }
+        return nil
+    }
+
     static func policyShortLabel(_ policy: FfiAgentInvokePolicy) -> String {
         switch policy {
         case .ownerOnly:
