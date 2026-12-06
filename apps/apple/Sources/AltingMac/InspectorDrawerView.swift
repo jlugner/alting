@@ -120,6 +120,7 @@ struct InspectorDrawerView: View {
                                 isPendingDelete: uiState.pendingDeleteMessageId == root.id,
                                 workspace: workspace,
                                 handleLookup: { workspace.handleForPrincipal($0) },
+                                onInspectBot: { uiState.inspectedBot = InspectedBotSelection(agent: $0) },
                                 onOpenThread: nil,
                                 onTogglePin: {
                                     Task { await workspace.togglePin(root) }
@@ -179,6 +180,7 @@ struct InspectorDrawerView: View {
                                     isPendingDelete: uiState.pendingDeleteMessageId == reply.id,
                                     workspace: workspace,
                                     handleLookup: { workspace.handleForPrincipal($0) },
+                                    onInspectBot: { uiState.inspectedBot = InspectedBotSelection(agent: $0) },
                                     onOpenThread: nil,
                                     onTogglePin: {
                                         Task { await workspace.togglePin(reply) }
@@ -356,6 +358,7 @@ struct InspectorDrawerView: View {
                                 isPendingDelete: uiState.pendingDeleteMessageId == message.id,
                                 workspace: workspace,
                                 handleLookup: { workspace.handleForPrincipal($0) },
+                                onInspectBot: { uiState.inspectedBot = InspectedBotSelection(agent: $0) },
                                 onOpenThread: {
                                     uiState.selectedMessageId = nil
                                     uiState.pendingDeleteMessageId = nil

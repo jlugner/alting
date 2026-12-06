@@ -1720,3 +1720,146 @@ struct KeyboardShortcutsSheet: View {
         }
     }
 }
+
+struct PrincipalProfilePopover: View {
+    let principal: FfiPrincipal
+    let workspace: WorkspaceStore
+    let onInspectBot: ((FfiAgentConfig) -> Void)?
+    let onDismiss: () -> Void
+
+    @State private var isOpeningDm = false
+    @State private var errorMessage: String?
+
+    private var agentConfig: FfiAgentConfig? {
+        workspace.agents.first(where: { $0.principal.id == principal.id })
+    }
+
+    private var isSelf: Bool {
+        principal.id == workspace.server.principalId
+    }
+
+    private var isBotOwner: Bool {
+        guard let agent = agentConfig else { return false }
+        return agent.ownerHumanId == workspace.server.principalId
+    }
+
+    private var ownerDisplayLabel: String? {
+        guard principal.kind == .agent else { return nil }
+        guard let ownerId = agentConfig?.ownerHumanId ?? principal.ownerHumanId else { return nil }
+        let handle = workspace.handleForPrincipal(ownerId).map { "@\($0)" } ?? ownerId
+        return ownerId == workspace.server.principalId ? "\(handle) (You)" : handle
+    }
+
+    private var displayTitle: String {
+        principal.displayName.isEmpty ? principal.handle : principal.displayName
+    }
+
+    private var subtitleBio: String? {
+        let desc = (agentConfig?.description ?? principal.bio).trimmingCharacters(in: .whitespacesAndNewlines)
+        return desc.isEmpty ? nil : desc
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 11) {
+                PrincipalAvatarView(principal: principal, size: 42, workspace: workspace)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(displayTitle)
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                        PrincipalKindBadge(kind: principal.kind)
+                    }
+                    Text("@\(principal.handle)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if let ownerDisplayLabel {
+                HStack(spacing: 6) {
+                    Text("Owner")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(ownerDisplayLabel)
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+            }
+
+            if let agent = agentConfig {
+                HStack(spacing: 6) {
+                    Text("Access")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(AltingFormatters.policyShortLabel(agent.invokePolicy)) · \(agent.isActive ? "Active" : "Paused")")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(agent.isActive ? .primary : .secondary)
+                }
+            }
+
+            if let subtitleBio {
+                Text(subtitleBio)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.red)
+            }
+
+            if !isSelf || agentConfig != nil {
+                AltingHairline()
+
+                HStack(spacing: 8) {
+                    if !isSelf {
+                        Button {
+                            openDirectMessage()
+                        } label: {
+                            Label(isOpeningDm ? "Opening…" : "Message", systemImage: "bubble.left")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(AltingSecondaryButtonStyle(compact: true))
+                        .disabled(isOpeningDm)
+                    }
+
+                    if let agent = agentConfig, let onInspectBot {
+                        Button {
+                            onDismiss()
+                            onInspectBot(agent)
+                        } label: {
+                            Label(isBotOwner ? "Configure Bot" : "Bot Info", systemImage: isBotOwner ? "slider.horizontal.3" : "info.circle")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(AltingPrimaryButtonStyle(compact: true))
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
+    }
+
+    private func openDirectMessage() {
+        isOpeningDm = true
+        errorMessage = nil
+        Task {
+            do {
+                let channel = try await workspace.openDm(targetPrincipal: principal.id)
+                if workspace.selectedChannelId != channel.id {
+                    await workspace.selectChannel(channel.id)
+                }
+                onDismiss()
+            } catch {
+                errorMessage = AltingFormatters.errorMessage(error)
+            }
+            isOpeningDm = false
+        }
+    }
+}

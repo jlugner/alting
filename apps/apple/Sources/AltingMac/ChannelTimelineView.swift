@@ -12,6 +12,7 @@ struct ChannelTimelineView: View {
     @State private var pendingAttachments: [PendingAttachment] = []
     @State private var isDropTargeted = false
     @State private var showInvitePopover = false
+    @State private var showHeaderProfilePopover = false
     @State private var isCreatingWorkspaceInvite = false
     @State private var inviteStatusMessage: String?
     @State private var selectedMentionIndex = 0
@@ -169,19 +170,36 @@ struct ChannelTimelineView: View {
                 }
 
                 if let peer = resolveDmPeer(for: channel) {
-                    PrincipalAvatarView(principal: peer, size: 20, workspace: workspace)
-                    Text("@\(peer.handle)")
-                        .font(.system(size: 14, weight: .semibold))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    if peer.kind == .agent {
-                        let ownerId = peer.ownerHumanId
-                            ?? workspace.agents.first(where: { $0.principal.id == peer.id })?.ownerHumanId
-                        let ownerHandle = ownerId.flatMap { workspace.handleForPrincipal($0) }
-                        Text(ownerHandle.map { "BOT · owned by @\($0)" } ?? "BOT")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
+                    let botConfig = workspace.agents.first(where: { $0.principal.id == peer.id })
+                    Button {
+                        showHeaderProfilePopover = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            PrincipalAvatarView(principal: peer, size: 20, workspace: workspace)
+                            Text("@\(peer.handle)")
+                                .font(.system(size: 14, weight: .semibold))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            if peer.kind == .agent {
+                                let ownerId = peer.ownerHumanId ?? botConfig?.ownerHumanId
+                                let ownerHandle = ownerId.flatMap { workspace.handleForPrincipal($0) }
+                                Text(ownerHandle.map { "BOT · owned by @\($0)" } ?? "BOT")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(botConfig != nil ? "View & configure @\(peer.handle)" : "View @\(peer.handle)'s profile")
+                    .popover(isPresented: $showHeaderProfilePopover, arrowEdge: .bottom) {
+                        PrincipalProfilePopover(
+                            principal: peer,
+                            workspace: workspace,
+                            onInspectBot: { uiState.inspectedBot = InspectedBotSelection(agent: $0) },
+                            onDismiss: { showHeaderProfilePopover = false }
+                        )
                     }
                 } else {
                     HStack(spacing: 3) {
@@ -213,6 +231,17 @@ struct ChannelTimelineView: View {
                 }
 
                 Spacer(minLength: 8)
+
+                if let peer = resolveDmPeer(for: channel),
+                   let botConfig = workspace.agents.first(where: { $0.principal.id == peer.id }) {
+                    let isOwner = botConfig.ownerHumanId == workspace.server.principalId
+                    GhostIconButton(
+                        systemImage: isOwner ? "slider.horizontal.3" : "info.circle",
+                        helpText: isOwner ? "Configure @\(peer.handle)" : "Bot Info"
+                    ) {
+                        uiState.inspectedBot = InspectedBotSelection(agent: botConfig)
+                    }
+                }
 
                 if channel.kind == .private || ((channel.kind == .public) && !workspace.agents.isEmpty) {
                     GhostIconButton(
@@ -389,6 +418,7 @@ struct ChannelTimelineView: View {
                                     isPendingDelete: uiState.pendingDeleteMessageId == message.id,
                                     workspace: workspace,
                                     handleLookup: { workspace.handleForPrincipal($0) },
+                                    onInspectBot: { uiState.inspectedBot = InspectedBotSelection(agent: $0) },
                                     onOpenThread: {
                                         uiState.selectedMessageId = nil
                                         uiState.pendingDeleteMessageId = nil
@@ -678,6 +708,7 @@ struct MessageRowView: View {
     var isPendingDelete: Bool = false
     var workspace: WorkspaceStore? = nil
     var handleLookup: ((String) -> String?)? = nil
+    var onInspectBot: ((FfiAgentConfig) -> Void)? = nil
     let onOpenThread: (() -> Void)?
     let onTogglePin: (() -> Void)?
     let onToggleReaction: (String) -> Void
@@ -690,6 +721,8 @@ struct MessageRowView: View {
     var onCancelDelete: (() -> Void)? = nil
 
     @State private var isHovering = false
+    @State private var isHoveringAuthor = false
+    @State private var showAuthorProfile = false
 
     private static let quickEmojis = ["👀", "✅", "👍", "🚀"]
 
@@ -708,8 +741,16 @@ struct MessageRowView: View {
                     .padding(.top, 2)
                     .opacity(effectiveHover ? 1 : 0)
             } else {
-                PrincipalAvatarView(principal: message.author, size: avatarSize, workspace: workspace)
-                    .padding(.top, 1)
+                Button {
+                    if workspace != nil {
+                        showAuthorProfile = true
+                    }
+                } label: {
+                    PrincipalAvatarView(principal: message.author, size: avatarSize, workspace: workspace)
+                        .padding(.top, 1)
+                }
+                .buttonStyle(.plain)
+                .help("View @\(message.author.handle)")
             }
 
             VStack(alignment: .leading, spacing: 4) {
@@ -719,9 +760,28 @@ struct MessageRowView: View {
                             ? message.author.handle
                             : message.author.displayName
 
-                        Text(displayName)
-                            .font(.system(size: 13, weight: .semibold))
-                            .help("@\(message.author.handle)")
+                        Button {
+                            if workspace != nil {
+                                showAuthorProfile = true
+                            }
+                        } label: {
+                            Text(displayName)
+                                .font(.system(size: 13, weight: .semibold))
+                                .underline(isHoveringAuthor && workspace != nil, color: .secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { isHoveringAuthor = $0 }
+                        .help("View @\(message.author.handle)")
+                        .popover(isPresented: $showAuthorProfile, arrowEdge: .bottom) {
+                            if let workspace {
+                                PrincipalProfilePopover(
+                                    principal: message.author,
+                                    workspace: workspace,
+                                    onInspectBot: onInspectBot,
+                                    onDismiss: { showAuthorProfile = false }
+                                )
+                            }
+                        }
 
                         PrincipalKindBadge(kind: message.author.kind)
 

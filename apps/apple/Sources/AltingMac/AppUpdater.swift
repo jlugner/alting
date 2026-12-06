@@ -240,7 +240,7 @@ final class AppUpdater {
                 let pid = String(ProcessInfo.processInfo.processIdentifier)
                 let disableOpen = ProcessInfo.processInfo.environment["ALTING_DISABLE_RELAUNCH_OPEN"] == "1" ? "1" : "0"
                 let relaunchScript = """
-                nohup /bin/sh -c 'PID="$1"; SRC="$2"; DST="$3"; TMP="$4"; SKIP_OPEN="$5"; i=0; while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 40 ]; do sleep 0.1; i=$((i + 1)); done; if kill -0 "$PID" 2>/dev/null; then kill -TERM "$PID" 2>/dev/null || true; sleep 0.2; fi; if rm -rf "$DST" && mv "$SRC" "$DST"; then xattr -cr "$DST" 2>/dev/null || true; rm -rf "$TMP" 2>/dev/null || true; if [ "$SKIP_OPEN" != "1" ]; then open "$DST"; fi; fi' _ "$1" "$2" "$3" "$4" "$5" </dev/null >/dev/null 2>&1 &
+                nohup /bin/sh -c 'PID="$1"; SRC="$2"; DST="$3"; TMP="$4"; SKIP_OPEN="$5"; i=0; while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 40 ]; do sleep 0.1; i=$((i + 1)); done; if kill -0 "$PID" 2>/dev/null; then kill -TERM "$PID" 2>/dev/null || true; sleep 0.2; fi; if rm -rf "$DST" && mv "$SRC" "$DST"; then xattr -cr "$DST" 2>/dev/null || true; rm -rf "$TMP" 2>/dev/null || true; if [ "$SKIP_OPEN" != "1" ]; then open -n "$DST"; fi; fi' _ "$1" "$2" "$3" "$4" "$5" </dev/null >/dev/null 2>&1 &
                 """
                 let launchResult = try await Self.runProcess(
                     executablePath: "/bin/sh",
