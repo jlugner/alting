@@ -484,6 +484,7 @@ pub struct AppState {
     pub status_toast: Option<(String, bool, Instant)>,
     pub modal: Option<Modal>,
     pub should_quit: bool,
+    pub request_update: bool,
 
     /// Layout rects recorded during render for mouse hit testing.
     pub sidebar_rect: ratatui::layout::Rect,
@@ -531,6 +532,7 @@ impl AppState {
             status_toast: None,
             modal: None,
             should_quit: false,
+            request_update: false,
             sidebar_rect: ratatui::layout::Rect::default(),
             timeline_rect: ratatui::layout::Rect::default(),
             inspector_rect: ratatui::layout::Rect::default(),
@@ -683,6 +685,19 @@ impl AppState {
         {
             self.sidebar_index = idx;
         }
+    }
+
+    pub fn owner_handle_for_principal(&self, principal: &PrincipalView) -> Option<String> {
+        let owner_id = principal.owner_human_id.as_ref().or_else(|| {
+            self.agents
+                .iter()
+                .find(|a| a.principal.id == principal.id)
+                .map(|a| &a.owner_human_id)
+        })?;
+        self.principals
+            .iter()
+            .find(|p| &p.id == owner_id)
+            .map(|p| p.handle.clone())
     }
 
     pub fn resolve_dm_peer(&self, channel: &ChannelView) -> Option<PrincipalView> {

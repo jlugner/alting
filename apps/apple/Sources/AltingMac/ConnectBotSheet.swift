@@ -62,6 +62,16 @@ struct ConnectBotSheet: View {
         workspace.server.url.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
+    private var canEditExisting: Bool {
+        guard let existing = existingAgent else { return true }
+        return existing.ownerHumanId == workspace.server.principalId
+    }
+
+    private func ownerDisplayLabel(for ownerHumanId: String) -> String {
+        let handle = workspace.handleForPrincipal(ownerHumanId).map { "@\($0)" } ?? ownerHumanId
+        return ownerHumanId == workspace.server.principalId ? "\(handle) (You)" : handle
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             headerView
@@ -73,7 +83,9 @@ struct ConnectBotSheet: View {
                         snippetsSection
                     } else if let existing = existingAgent {
                         editAgentForm(existing)
-                        snippetsSection
+                        if canEditExisting {
+                            snippetsSection
+                        }
                     } else {
                         createAgentForm
                     }
@@ -171,8 +183,11 @@ struct ConnectBotSheet: View {
         if createdAgent != nil {
             return "Save this bot token now — it is only displayed once."
         }
-        if existingAgent != nil {
-            return "Update permissions, status, or copy integration snippets."
+        if let existing = existingAgent {
+            let owner = ownerDisplayLabel(for: existing.ownerHumanId)
+            return canEditExisting
+                ? "Owned by \(owner) · Manage permissions and integration snippets."
+                : "Owned by \(owner) · Read-only."
         }
         return "Create a bot principal with a scoped token for MCP or alting bridge."
     }
@@ -270,53 +285,91 @@ struct ConnectBotSheet: View {
     }
 
     private func editAgentForm(_ agent: FfiAgentConfig) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            botAvatarPickerRow
+        let isOwner = canEditExisting
+        return VStack(alignment: .leading, spacing: 12) {
+            if isOwner {
+                botAvatarPickerRow
+
+                HStack {
+                    Text("Bot Active")
+                        .font(.system(size: 13))
+                    Spacer()
+                    Toggle("", isOn: $isActive)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    AltingTheme.elevatedCardBackground,
+                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(AltingTheme.hairline, lineWidth: 1)
+                )
+
+                AltingField("Description") {
+                    AltingTextInput(prompt: "Bot purpose", text: $description)
+                }
+
+                AltingField("Read Scope") {
+                    AltingSegmentedTabs(
+                        options: [
+                            (FfiAgentReadScope.allPublic, "All Public"),
+                            (FfiAgentReadScope.invitedOnly, "Invited Only"),
+                        ],
+                        selection: $readScope
+                    )
+                }
+
+                AltingField("Who Can Invoke (@mention)") {
+                    AltingSegmentedTabs(
+                        options: [
+                            (FfiAgentInvokePolicy.ownerOnly, "Owner Only"),
+                            (FfiAgentInvokePolicy.trusted, "Trusted"),
+                            (FfiAgentInvokePolicy.everyone, "Everyone"),
+                        ],
+                        selection: $invokePolicy
+                    )
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    readOnlyInfoRow("Owner", value: ownerDisplayLabel(for: agent.ownerHumanId))
+                    readOnlyInfoRow("Status", value: agent.isActive ? "Active" : "Paused")
+                    readOnlyInfoRow("Read Scope", value: AltingFormatters.readScopeLabel(agent.readScope))
+                    readOnlyInfoRow("Who Can Invoke", value: AltingFormatters.policyShortLabel(agent.invokePolicy))
+                    if !agent.description.isEmpty {
+                        readOnlyInfoRow("Description", value: agent.description)
+                    }
+                }
+                .padding(12)
+                .background(
+                    AltingTheme.elevatedCardBackground,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(AltingTheme.hairline, lineWidth: 1)
+                )
+
+                Text("Only \(ownerDisplayLabel(for: agent.ownerHumanId)) can change this bot's settings.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+            }
 
             HStack {
-                Text("Bot Active")
-                    .font(.system(size: 13))
+                Text("Owner")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
                 Spacer()
-                Toggle("", isOn: $isActive)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
+                Text(ownerDisplayLabel(for: agent.ownerHumanId))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(
-                AltingTheme.elevatedCardBackground,
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .stroke(AltingTheme.hairline, lineWidth: 1)
-            )
-
-            AltingField("Description") {
-                AltingTextInput(prompt: "Bot purpose", text: $description)
-            }
-
-            AltingField("Read Scope") {
-                AltingSegmentedTabs(
-                    options: [
-                        (FfiAgentReadScope.allPublic, "All Public"),
-                        (FfiAgentReadScope.invitedOnly, "Invited Only"),
-                    ],
-                    selection: $readScope
-                )
-            }
-
-            AltingField("Who Can Invoke (@mention)") {
-                AltingSegmentedTabs(
-                    options: [
-                        (FfiAgentInvokePolicy.ownerOnly, "Owner Only"),
-                        (FfiAgentInvokePolicy.trusted, "Trusted"),
-                        (FfiAgentInvokePolicy.everyone, "Everyone"),
-                    ],
-                    selection: $invokePolicy
-                )
-            }
+            .padding(.horizontal, 4)
 
             HStack {
                 Text("Principal ID")
@@ -329,6 +382,18 @@ struct ConnectBotSheet: View {
                     .textSelection(.enabled)
             }
             .padding(.horizontal, 4)
+        }
+    }
+
+    private func readOnlyInfoRow(_ label: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label)
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 12)
+            Text(value)
+                .font(.system(size: 12.5, weight: .medium))
+                .multilineTextAlignment(.trailing)
         }
     }
 
@@ -528,12 +593,14 @@ struct ConnectBotSheet: View {
                 .buttonStyle(AltingSecondaryButtonStyle())
                 .keyboardShortcut(.cancelAction)
 
-                Button("Save Changes") {
-                    saveExistingAgent(existing)
+                if canEditExisting {
+                    Button("Save Changes") {
+                        saveExistingAgent(existing)
+                    }
+                    .buttonStyle(AltingPrimaryButtonStyle())
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(isSubmitting)
                 }
-                .buttonStyle(AltingPrimaryButtonStyle())
-                .keyboardShortcut(.defaultAction)
-                .disabled(isSubmitting)
             } else {
                 Button("Cancel") {
                     dismiss()

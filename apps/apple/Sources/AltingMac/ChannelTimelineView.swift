@@ -174,6 +174,15 @@ struct ChannelTimelineView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    if peer.kind == .agent {
+                        let ownerId = peer.ownerHumanId
+                            ?? workspace.agents.first(where: { $0.principal.id == peer.id })?.ownerHumanId
+                        let ownerHandle = ownerId.flatMap { workspace.handleForPrincipal($0) }
+                        Text(ownerHandle.map { "BOT · owned by @\($0)" } ?? "BOT")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
                 } else {
                     HStack(spacing: 3) {
                         if channel.kind == .private {

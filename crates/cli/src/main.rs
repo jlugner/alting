@@ -617,7 +617,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bench::run_bench_command(client, args).await?;
         }
         Command::Tui(args) => {
-            tui::run_tui(client, server_url, has_token, cfg_path, cfg, args).await?;
+            if tui::run_tui(client, server_url, has_token, cfg_path, cfg, args).await?
+                == tui::TuiExit::UpdateAndRestart
+            {
+                run_self_update_and_restart()?;
+            }
         }
         Command::Join { invite } => {
             let mut tui_args = tui::TuiArgs::default();
@@ -626,7 +630,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| server_url.clone());
             tui_args.invite = Some(invite);
             let join_client = AltingClient::new(&resolved_url, None)?;
-            tui::run_tui(join_client, resolved_url, false, cfg_path, cfg, tui_args).await?;
+            if tui::run_tui(join_client, resolved_url, false, cfg_path, cfg, tui_args).await?
+                == tui::TuiExit::UpdateAndRestart
+            {
+                run_self_update_and_restart()?;
+            }
         }
         Command::Update {
             version,
@@ -637,6 +645,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+fn run_self_update_and_restart() -> Result<(), Box<dyn std::error::Error>> {
+    run_self_update(None, false)?;
+    let exe = std::env::current_exe()?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&exe).args(&args).exec();
+        Err(Box::new(err))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = std::process::Command::new(&exe).args(&args).status()?;
+        if !status.success() {
+            return Err(format!("relaunch exited with {status}").into());
+        }
+        Ok(())
+    }
 }
 
 fn run_self_update(

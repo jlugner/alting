@@ -32,6 +32,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiExit {
+    Quit,
+    UpdateAndRestart,
+}
+
 #[derive(Debug, Args, Default)]
 pub struct TuiArgs {
     /// Initial channel name or ID to open (defaults to #general)
@@ -126,7 +132,7 @@ pub async fn run_tui(
     cfg_path: PathBuf,
     mut cfg: CliConfig,
     args: TuiArgs,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<TuiExit, Box<dyn std::error::Error>> {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
@@ -229,7 +235,11 @@ pub async fn run_tui(
     if let Some(h) = ws_handle {
         h.abort();
     }
-    Ok(())
+    if state.request_update {
+        Ok(TuiExit::UpdateAndRestart)
+    } else {
+        Ok(TuiExit::Quit)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -572,6 +582,10 @@ fn handle_sidebar_key(
     let entries = state.sidebar_entries();
     match key.code {
         KeyCode::Char('q') => state.should_quit = true,
+        KeyCode::Char('U') => {
+            state.request_update = true;
+            state.should_quit = true;
+        }
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
         KeyCode::Char('/') => state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default())),
         KeyCode::Char('c') => state.modal = Some(Modal::CreateChannel(CreateChannelModal::default())),
@@ -612,6 +626,10 @@ fn handle_timeline_key(
 ) {
     match key.code {
         KeyCode::Char('q') => state.should_quit = true,
+        KeyCode::Char('U') => {
+            state.request_update = true;
+            state.should_quit = true;
+        }
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
         KeyCode::Char('/') => state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default())),
         KeyCode::Char('c') => state.modal = Some(Modal::CreateChannel(CreateChannelModal::default())),
@@ -705,6 +723,10 @@ fn handle_inspector_key(
 ) {
     match key.code {
         KeyCode::Char('q') => state.should_quit = true,
+        KeyCode::Char('U') => {
+            state.request_update = true;
+            state.should_quit = true;
+        }
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
         KeyCode::Char('h') | KeyCode::Left => {
             state.pending_delete_id = None;

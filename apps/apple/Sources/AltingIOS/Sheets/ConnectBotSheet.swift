@@ -77,6 +77,16 @@ struct ConnectBotSheet: View {
         )
     }
 
+    private var canEditExisting: Bool {
+        guard let existing = existingAgent else { return true }
+        return existing.ownerHumanId == workspace.server.principalId
+    }
+
+    private func ownerDisplayLabel(for ownerHumanId: String) -> String {
+        let handle = workspace.handleForPrincipal(ownerHumanId).map { "@\($0)" } ?? ownerHumanId
+        return ownerHumanId == workspace.server.principalId ? "\(handle) (You)" : handle
+    }
+
     private var hasAvatar: Bool {
         pendingAvatar != nil || (!pendingClearAvatar && existingAgent?.principal.avatarUrl?.isEmpty == false)
     }
@@ -91,7 +101,9 @@ struct ConnectBotSheet: View {
                     snippetSection
                 } else if let existing = existingAgent {
                     editSections(existing)
-                    snippetSection
+                    if canEditExisting {
+                        snippetSection
+                    }
                 } else {
                     createSections
                 }
@@ -131,9 +143,11 @@ struct ConnectBotSheet: View {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Close") { dismiss() }
             }
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Save") { save(existing) }
-                    .disabled(isSubmitting)
+            if canEditExisting {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { save(existing) }
+                        .disabled(isSubmitting)
+                }
             }
         } else {
             ToolbarItem(placement: .cancellationAction) {
@@ -161,7 +175,12 @@ struct ConnectBotSheet: View {
                             .font(.headline)
                         PrincipalKindBadge(kind: .agent)
                     }
-                    if createdAgent == nil {
+                    if let existing = existingAgent {
+                        Text("Owned by \(ownerDisplayLabel(for: existing.ownerHumanId))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if createdAgent == nil && canEditExisting {
                         HStack(spacing: 14) {
                             PhotosPicker(selection: $avatarSelection, matching: .images) {
                                 Text(hasAvatar ? "Change Photo" : "Add Photo")
@@ -209,12 +228,13 @@ struct ConnectBotSheet: View {
             }
             .disabled(cleanHandle.isEmpty || isSubmitting)
         } footer: {
-            Text("The token is shown once. Store it in your agent's MCP config or bridge.toml.")
+            Text("The token is shown only once.")
         }
     }
 
     @ViewBuilder
     private func editSections(_ existing: FfiAgentConfig) -> some View {
+        let isOwner = canEditExisting
         Section {
             Button {
                 openDm(existing)
@@ -224,9 +244,17 @@ struct ConnectBotSheet: View {
         }
 
         Section("About") {
-            TextField("Description", text: $description, axis: .vertical)
-                .lineLimit(2...4)
-            Toggle("Active", isOn: $isActive)
+            LabeledContent("Owner", value: ownerDisplayLabel(for: existing.ownerHumanId))
+            if isOwner {
+                TextField("Description", text: $description, axis: .vertical)
+                    .lineLimit(2...4)
+                Toggle("Active", isOn: $isActive)
+            } else {
+                if !existing.description.isEmpty {
+                    LabeledContent("Description", value: existing.description)
+                }
+                LabeledContent("Status", value: existing.isActive ? "Active" : "Paused")
+            }
             LabeledContent("Principal ID") {
                 Text(existing.principal.id)
                     .font(.caption.monospaced())
@@ -237,12 +265,20 @@ struct ConnectBotSheet: View {
             .contextMenu {
                 Button("Copy") { AltingFormatters.copyToClipboard(existing.principal.id) }
             }
-            if let owner = workspace.handleForPrincipal(existing.ownerHumanId) {
-                LabeledContent("Owner", value: "@\(owner)")
-            }
         }
 
-        permissionsSection
+        if isOwner {
+            permissionsSection
+        } else {
+            Section {
+                LabeledContent("Reads", value: AltingFormatters.readScopeLabel(existing.readScope))
+                LabeledContent("Who Can Invoke", value: AltingFormatters.policyLabel(existing.invokePolicy))
+            } header: {
+                Text("Permissions")
+            } footer: {
+                Text("Only \(ownerDisplayLabel(for: existing.ownerHumanId)) can change settings for this bot.")
+            }
+        }
     }
 
     private var permissionsSection: some View {

@@ -382,23 +382,28 @@ fn draw_channel_header(frame: &mut Frame, state: &AppState, area: Rect) {
         left_spans.push(Span::styled("[☰] ", Style::default().fg(FG_MUTED)));
     }
     if let Some(ch) = state.selected_channel() {
-        let (prefix, name, title_color, is_bot_dm) = match ch.kind {
-            ChannelKind::Public => ("# ", channel_display_name(ch), ACCENT, false),
-            ChannelKind::Private => ("🔒 ", channel_display_name(ch), ACCENT, false),
+        let (prefix, name, title_color, bot_owner) = match ch.kind {
+            ChannelKind::Public => ("# ", channel_display_name(ch), ACCENT, None),
+            ChannelKind::Private => ("🔒 ", channel_display_name(ch), ACCENT, None),
             ChannelKind::Dm => {
                 if let Some(peer) = state.resolve_dm_peer(ch) {
                     let is_bot = peer.kind == PrincipalKind::Agent;
+                    let owner = if is_bot {
+                        Some(state.owner_handle_for_principal(&peer))
+                    } else {
+                        None
+                    };
                     (
                         "@",
                         peer.handle,
                         if is_bot { BOT_COLOR } else { ACCENT_SOFT },
-                        is_bot,
+                        owner,
                     )
                 } else {
-                    ("", channel_display_name(ch), ACCENT_SOFT, false)
+                    ("", channel_display_name(ch), ACCENT_SOFT, None)
                 }
             }
-            ChannelKind::GroupDm => ("", channel_display_name(ch), ACCENT_SOFT, false),
+            ChannelKind::GroupDm => ("", channel_display_name(ch), ACCENT_SOFT, None),
         };
         left_spans.push(Span::styled(prefix, Style::default().fg(FG_MUTED)));
         left_spans.push(Span::styled(
@@ -407,8 +412,12 @@ fn draw_channel_header(frame: &mut Frame, state: &AppState, area: Rect) {
                 .fg(title_color)
                 .add_modifier(Modifier::BOLD),
         ));
-        if is_bot_dm {
-            left_spans.push(Span::styled("  BOT", Style::default().fg(FG_MUTED)));
+        if let Some(maybe_owner) = bot_owner {
+            let label = match maybe_owner {
+                Some(owner) => format!("  BOT · owned by @{owner}"),
+                None => "  BOT".to_string(),
+            };
+            left_spans.push(Span::styled(label, Style::default().fg(FG_MUTED)));
         }
         if !ch.topic.is_empty() {
             left_spans.push(Span::styled(
@@ -1462,7 +1471,7 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         }
         Modal::Help => {
-            let rect = centered_rect(58, 22, area);
+            let rect = centered_rect(58, 23, area);
             frame.render_widget(Clear, rect);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -1489,6 +1498,7 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 ("  a (on prompt)", "Resolve interactive agent prompt"),
                 ("  o", "Download & open attachment"),
                 ("  c", "Create new channel"),
+                ("  U", "Update & restart alting"),
                 ("", ""),
                 ("  Esc / ?", "Close help"),
             ];
