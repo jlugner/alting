@@ -14,6 +14,7 @@ struct BuildOptions {
     release: bool,
     disable_sandbox: bool,
     ios: bool,
+    device: bool,
 }
 
 fn workspace_root() -> PathBuf {
@@ -512,6 +513,7 @@ fn parse_flags(flags: &[String]) -> Result<BuildOptions, String> {
             "--release" => opts.release = true,
             "--disable-sandbox" => opts.disable_sandbox = true,
             "--ios" => opts.ios = true,
+            "--device" => opts.device = true,
             other => return Err(format!("unknown flag: {other}")),
         }
     }
@@ -524,7 +526,7 @@ fn main() -> ExitCode {
 
     let Some(subcommand) = args.first().map(|s| s.as_str()) else {
         eprintln!(
-            "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app> [--release] [--disable-sandbox] [--ios]"
+            "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app> [--release] [--disable-sandbox] [--ios] [--device]"
         );
         return ExitCode::from(2);
     };
@@ -534,7 +536,7 @@ fn main() -> ExitCode {
         Err(err) => {
             eprintln!("xtask error: {err}");
             eprintln!(
-                "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app> [--release] [--disable-sandbox] [--ios]"
+                "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app> [--release] [--disable-sandbox] [--ios] [--device]"
             );
             return ExitCode::from(2);
         }
@@ -544,10 +546,10 @@ fn main() -> ExitCode {
         "build-xcframework" => build_xcframework(&root, opts.release, opts.ios),
         "build-mac-app" => build_mac_app(&root, opts),
         "build-dmg" => build_dmg(&root, opts),
-        "build-ios-app" => ios::build_ios_app(&root, opts.release),
+        "build-ios-app" => ios::build_ios_app(&root, opts.release, opts.device),
         _ => {
             eprintln!(
-                "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app> [--release] [--disable-sandbox] [--ios]"
+                "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app> [--release] [--disable-sandbox] [--ios] [--device]"
             );
             return ExitCode::from(2);
         }

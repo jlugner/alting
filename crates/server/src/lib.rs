@@ -74,6 +74,7 @@ pub fn build_router(state: AppState) -> Router {
     let upload_body_limit = state.max_upload_bytes.saturating_add(64 * 1024);
     Router::new()
         .route("/health", get(api::health))
+        .route("/join/{code}", get(api::join_invite_page))
         .route("/api/v1/auth/bootstrap", post(api::bootstrap_owner))
         .route("/api/v1/auth/register", post(api::register))
         .route("/api/v1/auth/login", post(api::login))

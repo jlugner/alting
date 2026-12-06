@@ -6,8 +6,8 @@ use alting_core::AltingClient;
 use alting_protocol::{
     AgentConfigView, ChannelId, ChannelKind, ChannelView, CreateChannelRequest, EventEnvelope,
     ListMessagesQuery, LoginRequest, MessageBlock, MessageId, MessageView, PrincipalId,
-    PrincipalView, PromptStyle, ResolvePromptRequest, SearchHit, SearchQuery, SendMessageRequest,
-    ServerFrame, UpdateMessageRequest,
+    PrincipalView, PromptStyle, RegisterRequest, ResolvePromptRequest, SearchHit, SearchQuery,
+    SendMessageRequest, ServerFrame, UpdateMessageRequest,
 };
 use clap::Args;
 use crossterm::{
@@ -22,9 +22,9 @@ use crossterm::{
 use futures_util::StreamExt;
 use ratatui::{backend::CrosstermBackend, Terminal};
 use state::{
-    channel_display_name, AppState, ConnectionState, CreateChannelField, CreateChannelModal,
-    FocusPane, InspectorKind, LoginModal, Modal, PromptResolveModal, QuickItem, QuickSwitcherModal,
-    SidebarEntry, QUICK_EMOJIS,
+    channel_display_name, AppState, AuthMode, ConnectionState, CreateChannelField,
+    CreateChannelModal, FocusPane, InspectorKind, LoginField, LoginModal, Modal,
+    PromptResolveModal, QuickItem, QuickSwitcherModal, SidebarEntry, QUICK_EMOJIS,
 };
 use std::collections::HashSet;
 use std::io;
@@ -32,11 +32,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default)]
 pub struct TuiArgs {
     /// Initial channel name or ID to open (defaults to #general)
     #[arg(long, short = 'c')]
     pub channel: Option<String>,
+
+    /// Invite link (`https://<server>/join/<code>`) or raw invite code to register a new account
+    #[arg(long, value_name = "INVITE_URL_OR_CODE")]
+    pub invite: Option<String>,
 
     /// Disable mouse wheel and click capture
     #[arg(long)]
@@ -148,15 +152,28 @@ pub async fn run_tui(
     let (ws_stop_tx, ws_stop_rx) = watch::channel(false);
     let mut ws_handle: Option<tokio::task::JoinHandle<()>> = None;
 
-    if has_token {
+    if let Some(ref invite_arg) = args.invite {
+        state.connection = ConnectionState::Disconnected;
+        let (target_url, invite_code) =
+            if let Some(parsed) = crate::invite_link::parse_invite_link(invite_arg) {
+                (parsed.server_url, parsed.invite_code)
+            } else {
+                (server_url.clone(), invite_arg.trim().to_string())
+            };
+        state.server_url = target_url.clone();
+        state.modal = Some(Modal::Login(LoginModal::for_invite(target_url, invite_code)));
+    } else if has_token {
         spawn_bootstrap(client.clone(), tx.clone());
         ws_handle = Some(spawn_ws_loop(client.clone(), tx.clone(), ws_stop_rx.clone()));
     } else {
         state.connection = ConnectionState::Disconnected;
-        state.modal = Some(Modal::Login(LoginModal::new(
-            server_url.clone(),
-            cfg.username.clone(),
-        )));
+        let modal = if let Some(parsed) = crate::invite_link::parse_invite_link(&server_url) {
+            state.server_url = parsed.server_url.clone();
+            LoginModal::for_invite(parsed.server_url, parsed.invite_code)
+        } else {
+            LoginModal::new(server_url.clone(), cfg.username.clone())
+        };
+        state.modal = Some(Modal::Login(modal));
     }
 
     let mut events = EventStream::new();
@@ -930,28 +947,83 @@ fn handle_modal_key(
             }
             if !form.submitting {
                 match key.code {
-                    KeyCode::Tab | KeyCode::Down => form.next_field(),
+                    KeyCode::Left => form.set_mode(AuthMode::SignIn),
+                    KeyCode::Right => form.set_mode(AuthMode::Register),
+                    KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        form.toggle_mode();
+                    }
+                    KeyCode::Tab | KeyCode::Down => {
+                        if form.active_field == LoginField::Url {
+                            if form.apply_invite_link_if_present() {
+                                state.modal = Some(Modal::Login(form));
+                                return;
+                            }
+                        }
+                        form.next_field();
+                    }
                     KeyCode::BackTab | KeyCode::Up => form.prev_field(),
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        form.active_value_mut().clear();
+                    }
                     KeyCode::Backspace => {
                         form.active_value_mut().pop();
                     }
                     KeyCode::Enter => {
-                        if form.url.trim().is_empty()
-                            || form.username.trim().is_empty()
-                            || form.password.is_empty()
-                        {
-                            form.error = Some("Enter server URL, username, and password.".to_string());
-                        } else {
-                            form.submitting = true;
-                            form.error = None;
-                            spawn_login(
-                                form.url.trim().to_string(),
-                                form.username.trim().to_string(),
-                                form.password.clone(),
-                                cfg_path.clone(),
-                                cfg.clone(),
-                                tx.clone(),
-                            );
+                        if form.apply_invite_link_if_present() {
+                            state.modal = Some(Modal::Login(form));
+                            return;
+                        }
+                        match form.mode {
+                            AuthMode::SignIn => {
+                                if form.url.trim().is_empty()
+                                    || form.username.trim().is_empty()
+                                    || form.password.is_empty()
+                                {
+                                    form.error =
+                                        Some("Enter server URL, username, and password.".to_string());
+                                } else {
+                                    form.submitting = true;
+                                    form.error = None;
+                                    spawn_login(
+                                        form.url.trim().to_string(),
+                                        form.username.trim().to_string(),
+                                        form.password.clone(),
+                                        cfg_path.clone(),
+                                        cfg.clone(),
+                                        tx.clone(),
+                                    );
+                                }
+                            }
+                            AuthMode::Register => {
+                                if form.url.trim().is_empty()
+                                    || form.invite_code.trim().is_empty()
+                                    || form.username.trim().is_empty()
+                                    || form.password.is_empty()
+                                {
+                                    form.error = Some(
+                                        "Enter server URL, invite code, username, and password."
+                                            .to_string(),
+                                    );
+                                } else {
+                                    form.submitting = true;
+                                    form.error = None;
+                                    let display_name = form.display_name.trim().to_string();
+                                    spawn_register(
+                                        form.url.trim().to_string(),
+                                        form.invite_code.trim().to_string(),
+                                        form.username.trim().to_string(),
+                                        if display_name.is_empty() {
+                                            None
+                                        } else {
+                                            Some(display_name)
+                                        },
+                                        form.password.clone(),
+                                        cfg_path.clone(),
+                                        cfg.clone(),
+                                        tx.clone(),
+                                    );
+                                }
+                            }
                         }
                     }
                     KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1187,7 +1259,19 @@ fn handle_paste_event(raw: &str, state: &mut AppState) {
     if let Some(modal) = state.modal.as_mut() {
         match modal {
             Modal::Login(form) if !form.submitting => {
-                form.active_value_mut().push_str(single_line.trim());
+                let pasted = single_line.trim();
+                if let Some(parsed) = crate::invite_link::parse_invite_link(pasted) {
+                    form.url = parsed.server_url;
+                    form.invite_code = parsed.invite_code;
+                    form.mode = AuthMode::Register;
+                    form.error = None;
+                    form.active_field = LoginField::Username;
+                } else {
+                    form.active_value_mut().push_str(pasted);
+                    if form.active_field == LoginField::Url {
+                        form.apply_invite_link_if_present();
+                    }
+                }
             }
             Modal::QuickSwitcher(q) => {
                 q.query.push_str(single_line.trim());
@@ -1868,6 +1952,21 @@ fn spawn_open_attachment(
     });
 }
 
+fn format_client_error(err: &alting_core::ClientError) -> String {
+    use std::error::Error as _;
+    let mut deepest: Option<String> = None;
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        deepest = Some(src.to_string());
+        cur = src.source();
+    }
+    match (err, deepest) {
+        (alting_core::ClientError::Api { message, .. }, _) => message.clone(),
+        (_, Some(root)) if !root.is_empty() => format!("{err} ({root})"),
+        _ => err.to_string(),
+    }
+}
+
 fn spawn_login(
     url: String,
     username: String,
@@ -1880,7 +1979,7 @@ fn spawn_login(
         let client = match AltingClient::new(&url, None) {
             Ok(c) => c,
             Err(err) => {
-                let _ = tx.send(BackendMsg::LoginFailed(err.to_string()));
+                let _ = tx.send(BackendMsg::LoginFailed(format_client_error(&err)));
                 return;
             }
         };
@@ -1905,7 +2004,55 @@ fn spawn_login(
                 });
             }
             Err(err) => {
-                let _ = tx.send(BackendMsg::LoginFailed(err.to_string()));
+                let _ = tx.send(BackendMsg::LoginFailed(format_client_error(&err)));
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_register(
+    url: String,
+    invite_code: String,
+    username: String,
+    display_name: Option<String>,
+    password: String,
+    cfg_path: PathBuf,
+    mut cfg: CliConfig,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        let client = match AltingClient::new(&url, None) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = tx.send(BackendMsg::LoginFailed(format_client_error(&err)));
+                return;
+            }
+        };
+        match client
+            .register(&RegisterRequest {
+                invite_code,
+                username,
+                password,
+                display_name,
+                email: None,
+            })
+            .await
+        {
+            Ok(res) => {
+                cfg.url = Some(url.clone());
+                cfg.username = Some(res.principal.handle.clone());
+                cfg.token = Some(res.token.clone());
+                let _ = save_config(&cfg_path, &cfg);
+                let authed = client.with_token(res.token);
+                let _ = tx.send(BackendMsg::LoggedIn {
+                    client: authed,
+                    server_url: url,
+                    me: res.principal,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::LoginFailed(format_client_error(&err)));
             }
         }
     });
@@ -2077,5 +2224,29 @@ mod tests {
         let qs_text = buffer_text(&term);
         assert!(qs_text.contains("Jump or Search"));
         assert!(qs_text.contains("# general"));
+    }
+
+    #[test]
+    fn tui_renders_join_with_invite_modal_and_extracts_invite_link() {
+        let mut state = sample_state();
+        let mut form = LoginModal::new(
+            "https://alting.example.com/join/INVITE_XYZ".to_string(),
+            None,
+        );
+        assert!(form.apply_invite_link_if_present());
+        assert_eq!(form.mode, AuthMode::Register);
+        assert_eq!(form.url, "https://alting.example.com");
+        assert_eq!(form.invite_code, "INVITE_XYZ");
+        assert_eq!(form.active_field, LoginField::Username);
+        form.error = Some("HTTP error: connection timed out".to_string());
+        state.modal = Some(Modal::Login(form));
+
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let text = buffer_text(&term);
+        assert!(text.contains("Join Alting with Invite"));
+        assert!(text.contains("INVITE_XYZ"));
+        assert!(text.contains("connection timed out"));
+        assert!(text.contains("Enter join"));
     }
 }

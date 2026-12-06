@@ -213,16 +213,27 @@ impl ComposerState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    SignIn,
+    Register,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginField {
     Url,
+    InviteCode,
     Username,
+    DisplayName,
     Password,
 }
 
 #[derive(Debug, Clone)]
 pub struct LoginModal {
+    pub mode: AuthMode,
     pub url: String,
+    pub invite_code: String,
     pub username: String,
+    pub display_name: String,
     pub password: String,
     pub active_field: LoginField,
     pub submitting: bool,
@@ -239,8 +250,11 @@ impl LoginModal {
             LoginField::Password
         };
         Self {
+            mode: AuthMode::SignIn,
             url: default_url,
+            invite_code: String::new(),
             username: default_user.unwrap_or_default(),
+            display_name: String::new(),
             password: String::new(),
             active_field,
             submitting: false,
@@ -248,26 +262,104 @@ impl LoginModal {
         }
     }
 
-    pub fn next_field(&mut self) {
-        self.active_field = match self.active_field {
-            LoginField::Url => LoginField::Username,
-            LoginField::Username => LoginField::Password,
-            LoginField::Password => LoginField::Url,
+    pub fn for_invite(server_url: String, invite_code: String) -> Self {
+        let active_field = if server_url.trim().is_empty() {
+            LoginField::Url
+        } else if invite_code.trim().is_empty() {
+            LoginField::InviteCode
+        } else {
+            LoginField::Username
         };
+        Self {
+            mode: AuthMode::Register,
+            url: server_url,
+            invite_code,
+            username: String::new(),
+            display_name: String::new(),
+            password: String::new(),
+            active_field,
+            submitting: false,
+            error: None,
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: AuthMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.error = None;
+        if mode == AuthMode::SignIn
+            && matches!(self.active_field, LoginField::InviteCode | LoginField::DisplayName)
+        {
+            self.active_field = LoginField::Username;
+        } else if mode == AuthMode::Register && self.invite_code.trim().is_empty() {
+            self.active_field = LoginField::InviteCode;
+        }
+    }
+
+    pub fn toggle_mode(&mut self) {
+        match self.mode {
+            AuthMode::SignIn => self.set_mode(AuthMode::Register),
+            AuthMode::Register => self.set_mode(AuthMode::SignIn),
+        }
+    }
+
+    /// If an invite link (e.g. `https://host/join/CODE`) was pasted into the server field,
+    /// automatically split it into `url` + `invite_code` and switch to `AuthMode::Register`.
+    pub fn apply_invite_link_if_present(&mut self) -> bool {
+        if let Some(parsed) = crate::invite_link::parse_invite_link(&self.url) {
+            self.url = parsed.server_url;
+            self.invite_code = parsed.invite_code;
+            self.mode = AuthMode::Register;
+            self.error = None;
+            if self.username.trim().is_empty() {
+                self.active_field = LoginField::Username;
+            } else {
+                self.active_field = LoginField::Password;
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn fields(&self) -> &'static [LoginField] {
+        match self.mode {
+            AuthMode::SignIn => &[LoginField::Url, LoginField::Username, LoginField::Password],
+            AuthMode::Register => &[
+                LoginField::Url,
+                LoginField::InviteCode,
+                LoginField::Username,
+                LoginField::DisplayName,
+                LoginField::Password,
+            ],
+        }
+    }
+
+    pub fn next_field(&mut self) {
+        let fields = self.fields();
+        let idx = fields
+            .iter()
+            .position(|f| *f == self.active_field)
+            .unwrap_or(0);
+        self.active_field = fields[(idx + 1) % fields.len()];
     }
 
     pub fn prev_field(&mut self) {
-        self.active_field = match self.active_field {
-            LoginField::Url => LoginField::Password,
-            LoginField::Username => LoginField::Url,
-            LoginField::Password => LoginField::Username,
-        };
+        let fields = self.fields();
+        let idx = fields
+            .iter()
+            .position(|f| *f == self.active_field)
+            .unwrap_or(0);
+        self.active_field = fields[(idx + fields.len() - 1) % fields.len()];
     }
 
     pub fn active_value_mut(&mut self) -> &mut String {
         match self.active_field {
             LoginField::Url => &mut self.url,
+            LoginField::InviteCode => &mut self.invite_code,
             LoginField::Username => &mut self.username,
+            LoginField::DisplayName => &mut self.display_name,
             LoginField::Password => &mut self.password,
         }
     }

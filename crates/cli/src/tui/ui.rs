@@ -1,5 +1,5 @@
 use crate::tui::state::{
-    channel_display_name, format_bytes, format_timestamp_hm, AppState, ComposerState,
+    channel_display_name, format_bytes, format_timestamp_hm, AppState, AuthMode, ComposerState,
     ConnectionState, CreateChannelField, FocusPane, InspectorKind, LoginField, Modal, QuickItem,
     SidebarEntry, INSPECTOR_OVERLAY_COLS,
 };
@@ -1074,53 +1074,179 @@ fn draw_footer(frame: &mut Frame, state: &AppState, area: Rect) {
 fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
     match modal {
         Modal::Login(form) => {
-            let rect = centered_rect(52, 13, area);
+            let is_register = form.mode == AuthMode::Register;
+            let modal_w = 66u16.min(area.width.saturating_sub(4)).max(36);
+            let modal_h = if is_register { 19 } else { 15 };
+            let rect = centered_rect(modal_w, modal_h, area);
             frame.render_widget(Clear, rect);
+            let title = if is_register {
+                " Join Alting with Invite "
+            } else {
+                " Sign in to Alting "
+            };
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(ACCENT))
-                .title(Span::styled(" Sign in to Alting ", Style::default().add_modifier(Modifier::BOLD)));
+                .title(Span::styled(
+                    title,
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
             let inner = block.inner(rect);
             frame.render_widget(block, rect);
 
-            let field_line = |label: &str, value: &str, active: bool| {
-                let marker = if active { "▎" } else { " " };
-                let style = if active {
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            let sections = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(2), // mode tabs
+                    Constraint::Min(5),    // fields
+                    Constraint::Length(3), // status / error
+                    Constraint::Length(1), // pinned footer hint
+                ])
+                .split(inner);
+
+            // Tab switcher bar
+            let sign_in_style = if !is_register {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(FG_MUTED)
+            };
+            let join_style = if is_register {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(FG_MUTED)
+            };
+            let tabs = Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    if !is_register { "[ Sign In ]" } else { "  Sign In  " },
+                    sign_in_style,
+                ),
+                Span::styled("   ", Style::default().fg(FG_MUTED)),
+                Span::styled(
+                    if is_register {
+                        "[ Join with Invite ]"
+                    } else {
+                        "  Join with Invite  "
+                    },
+                    join_style,
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(tabs), sections[0]);
+
+            // Fields — keep values cleanly clipped to single line with tail visible when active
+            let value_max = sections[1].width.saturating_sub(14) as usize;
+            let fit_val = |val: &str, active: bool| -> String {
+                let chars: Vec<char> = val.chars().collect();
+                if value_max == 0 || chars.len() <= value_max {
+                    return val.to_string();
+                }
+                if active {
+                    let tail: String = chars[chars.len() - value_max.saturating_sub(1)..]
+                        .iter()
+                        .collect();
+                    format!("…{tail}")
                 } else {
-                    Style::default().fg(FG_PRIMARY)
+                    let head: String = chars[..value_max.saturating_sub(1)].iter().collect();
+                    format!("{head}…")
+                }
+            };
+            let field_line = |label: &str, value: &str, placeholder: &str, active: bool| {
+                let marker = if active { "▎" } else { " " };
+                let (display, style) = if value.is_empty() && !placeholder.is_empty() {
+                    (
+                        placeholder.to_string(),
+                        Style::default().fg(FG_MUTED),
+                    )
+                } else if active {
+                    (
+                        fit_val(value, true),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    (fit_val(value, false), Style::default().fg(FG_PRIMARY))
                 };
                 Line::from(vec![
                     Span::styled(marker, Style::default().fg(ACCENT)),
-                    Span::styled(format!("{label:<10}"), Style::default().fg(FG_MUTED)),
-                    Span::styled(value.to_string(), style),
+                    Span::styled(format!(" {label:<11}"), Style::default().fg(FG_MUTED)),
+                    Span::styled(display, style),
                 ])
             };
+
             let masked = "•".repeat(form.password.chars().count());
-            let mut lines = vec![
-                Line::from(""),
-                field_line("Server", &form.url, form.active_field == LoginField::Url),
-                Line::from(""),
-                field_line("Username", &form.username, form.active_field == LoginField::Username),
-                Line::from(""),
-                field_line("Password", &masked, form.active_field == LoginField::Password),
+            let mut field_lines = vec![
+                field_line(
+                    "Server",
+                    &form.url,
+                    "https://... or paste invite link",
+                    form.active_field == LoginField::Url,
+                ),
                 Line::from(""),
             ];
-            if form.submitting {
-                lines.push(Line::from(Span::styled(" Signing in…", Style::default().fg(ACCENT))));
-            } else if let Some(ref err) = form.error {
-                lines.push(Line::from(Span::styled(
-                    format!(" {err}"),
-                    Style::default().fg(ERR_COLOR),
-                )));
-            } else {
-                lines.push(Line::from(Span::styled(
-                    " Tab next field  ·  Enter sign in  ·  Esc quit",
-                    Style::default().fg(FG_MUTED),
-                )));
+            if is_register {
+                field_lines.push(field_line(
+                    "Invite",
+                    &form.invite_code,
+                    "paste invite code",
+                    form.active_field == LoginField::InviteCode,
+                ));
+                field_lines.push(Line::from(""));
             }
-            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+            field_lines.push(field_line(
+                "Username",
+                &form.username,
+                "handle (lowercase)",
+                form.active_field == LoginField::Username,
+            ));
+            field_lines.push(Line::from(""));
+            if is_register {
+                field_lines.push(field_line(
+                    "Name",
+                    &form.display_name,
+                    "optional display name",
+                    form.active_field == LoginField::DisplayName,
+                ));
+                field_lines.push(Line::from(""));
+            }
+            field_lines.push(field_line(
+                "Password",
+                &masked,
+                "••••••••",
+                form.active_field == LoginField::Password,
+            ));
+            frame.render_widget(Paragraph::new(field_lines), sections[1]);
+
+            // Status / Error area
+            if form.submitting {
+                let busy = if is_register {
+                    " Creating account & signing in…"
+                } else {
+                    " Signing in…"
+                };
+                frame.render_widget(
+                    Paragraph::new(Span::styled(busy, Style::default().fg(ACCENT))),
+                    sections[2],
+                );
+            } else if let Some(ref err) = form.error {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        format!(" {err}"),
+                        Style::default().fg(ERR_COLOR),
+                    ))
+                    .wrap(Wrap { trim: true }),
+                    sections[2],
+                );
+            }
+
+            // Pinned bottom keybind bar
+            let action = if is_register { "join" } else { "sign in" };
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    format!(" Tab next  ·  ←/→ mode  ·  Enter {action}  ·  Esc quit"),
+                    Style::default().fg(FG_MUTED),
+                )),
+                sections[3],
+            );
         }
         Modal::QuickSwitcher(qs) => {
             let rect = centered_rect(64, 18, area);

@@ -101,6 +101,14 @@ struct AltingIOSApp: App {
 
                 Divider()
 
+                Button("Toggle Sidebar") {
+                    uiState.toggleSidebar()
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(appModel.activeWorkspace == nil)
+
+                Divider()
+
                 Button("Refresh Workspace") {
                     guard let workspace = appModel.activeWorkspace else { return }
                     Task { await workspace.refreshAll() }

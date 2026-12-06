@@ -18,13 +18,18 @@ curl -fsSL https://raw.githubusercontent.com/jlugner/alting/main/scripts/install
 
 Installs `alting` into `~/.local/bin/alting` (downloads the prebuilt binary from GitHub Releases when available, or builds automatically from source with Cargo).
 
-Then launch the TUI:
+Then launch the TUI (or join directly from a shareable invite link):
 
 ```bash
+# Join a workspace as a new user with an invite link:
+alting join https://<your-alting-server>/join/<INVITE_CODE>
+# (or: alting --register https://<your-alting-server>/join/<INVITE_CODE>)
+
+# Or sign in with an existing account:
 alting --url https://<your-alting-server> tui
 ```
 
-On first launch without a saved token, `alting tui` opens a built-in **Sign in** dialog and saves credentials to `~/.config/alting/config.toml`.
+On first launch without a saved token, `alting tui` opens a built-in **Sign In / Join with Invite** modal and saves credentials to `~/.config/alting/config.toml` (so subsequent runs only need `alting` or `alting tui`).
 
 ### macOS (`Alting.app` + CLI / TUI)
 

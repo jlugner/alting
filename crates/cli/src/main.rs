@@ -1,6 +1,7 @@
 mod bench;
 mod bridge;
 mod config;
+mod invite_link;
 mod mcp_stdio;
 mod tui;
 mod ui_cmd;
@@ -28,8 +29,12 @@ struct Cli {
     #[arg(long, env = "ALTING_CONFIG")]
     config: Option<PathBuf>,
 
+    /// Shortcut to register & join a server via an invite link (`https://<server>/join/<code>`)
+    #[arg(long, value_name = "INVITE_URL")]
+    register: Option<String>,
+
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -127,6 +132,11 @@ enum Command {
     Bench(bench::BenchArgs),
     /// Launch the minimalist interactive terminal UI (TUI)
     Tui(tui::TuiArgs),
+    /// Join a server using a shareable invite link (`https://<server>/join/<code>`)
+    Join {
+        /// Invite link (`https://<server>/join/<code>`) or raw invite code
+        invite: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -244,9 +254,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let token = cli.token.clone().or_else(|| cfg.token.clone());
     let has_token = token.is_some();
 
+    let command = if let Some(invite_url) = cli.register {
+        Command::Join { invite: invite_url }
+    } else {
+        cli.command
+            .unwrap_or_else(|| Command::Tui(tui::TuiArgs::default()))
+    };
+
     let client = AltingClient::new(&server_url, token)?;
 
-    match cli.command {
+    match command {
         Command::Bootstrap {
             username,
             password,
@@ -280,7 +297,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         expires_in_hours,
                     })
                     .await?;
+                let link = invite_link::format_invite_link(&server_url, &res.invite.code);
                 println!("Invite code: {}", res.invite.code);
+                println!("Invite link: {}", link);
+                println!("Join in TUI: alting join {}", link);
             }
         },
         Command::Register {
@@ -589,6 +609,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Tui(args) => {
             tui::run_tui(client, server_url, has_token, cfg_path, cfg, args).await?;
+        }
+        Command::Join { invite } => {
+            let mut tui_args = tui::TuiArgs::default();
+            let resolved_url = invite_link::parse_invite_link(&invite)
+                .map(|p| p.server_url)
+                .unwrap_or_else(|| server_url.clone());
+            tui_args.invite = Some(invite);
+            let join_client = AltingClient::new(&resolved_url, None)?;
+            tui::run_tui(join_client, resolved_url, false, cfg_path, cfg, tui_args).await?;
         }
     }
 

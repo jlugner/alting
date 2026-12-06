@@ -75,6 +75,10 @@ final class IOSUiState {
         didSet { syncCompactPathWithInspector() }
     }
     var compactPath: [CompactRoute] = []
+    /// iPad split-view columns; `.detailOnly` collapses the sidebar (⇧⌘S, like the Mac app).
+    var splitColumnVisibility: NavigationSplitViewVisibility = .all
+    /// Set by the workspace shell from the horizontal size class.
+    var isCompactLayout = true
     var activePane: MessagePane = .channel
     var selectedMessageId: String?
     var highlightedMessageId: String?
@@ -130,6 +134,29 @@ final class IOSUiState {
 
     func showSidebar() {
         requestCompactPath([])
+    }
+
+    /// Whether the channel list is on screen: iPhone root page, or the iPad sidebar column.
+    var isSidebarVisible: Bool {
+        isCompactLayout ? desiredCompactPath.isEmpty : splitColumnVisibility != .detailOnly
+    }
+
+    func toggleSidebar() {
+        setSidebarVisible(!isSidebarVisible)
+    }
+
+    func setSidebarVisible(_ visible: Bool) {
+        if isCompactLayout {
+            if visible {
+                showSidebar()
+            } else if appModel.activeWorkspace?.selectedChannelId != nil {
+                showChannelDetail()
+            }
+        } else {
+            withAnimation(.spring(duration: 0.35)) {
+                splitColumnVisibility = visible ? .all : .detailOnly
+            }
+        }
     }
 
     /// Waits (up to 3s) until no iPhone push/pop is animating or queued. Used by automation so

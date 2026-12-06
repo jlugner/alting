@@ -165,6 +165,7 @@ final class AutomationServer {
             ],
             "horizontal_size_class": window?.traitCollection.horizontalSizeClass == .regular ? "regular" : "compact",
             "compact_path": uiState.compactPath.map { $0 == .channel ? "channel" : "inspector" },
+            "show_sidebar": uiState.isSidebarVisible,
             "appearance": appearanceString(window),
             "dynamic_type": uiState.dynamicTypeOverride.map { String(describing: $0) } ?? "system",
             "keyboard_visible": isKeyboardVisible,
@@ -365,6 +366,15 @@ final class AutomationServer {
                 uiState.showSidebar()
             }
             try? await Task.sleep(for: .milliseconds(350))
+
+        case "toggle_sidebar":
+            uiState.toggleSidebar()
+
+        case "set_sidebar":
+            guard let visible = body["visible"] as? Bool else {
+                throw AutomationError.invalidInput("Missing boolean 'visible'")
+            }
+            uiState.setSidebarVisible(visible)
 
         case "open_dm":
             let workspace = try requireWorkspace()

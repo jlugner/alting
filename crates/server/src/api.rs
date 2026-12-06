@@ -67,6 +67,70 @@ pub async fn health(State(state): State<AppState>) -> Result<Json<serde_json::Va
     })))
 }
 
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub async fn join_invite_page(
+    Path(code): Path<String>,
+) -> (StatusCode, [(HeaderName, HeaderValue); 1], String) {
+    let safe_code = escape_html(code.trim());
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Join Alting</title>
+<style>
+  :root {{ color-scheme: light dark; --bg: #0f1115; --card: #161920; --fg: #e7eaf0; --muted: #8a93a6; --border: #262b36; --accent: #5eead4; }}
+  @media (prefers-color-scheme: light) {{ :root {{ --bg: #f6f7f9; --card: #ffffff; --fg: #111827; --muted: #6b7280; --border: #e5e7eb; --accent: #0f766e; }} }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--bg); color: var(--fg); font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; }}
+  main {{ width: min(620px, 100%); background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 28px; }}
+  h1 {{ margin: 0 0 6px; font-size: 20px; font-weight: 600; }}
+  p {{ margin: 0 0 18px; color: var(--muted); }}
+  h2 {{ margin: 18px 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }}
+  pre {{ margin: 0; padding: 12px 14px; background: var(--bg); border: 1px solid var(--border); border-radius: 9px; overflow-x: auto; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }}
+  code {{ color: var(--accent); }}
+  .code-pill {{ display: inline-block; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }}
+</style>
+</head>
+<body>
+<main>
+  <h1>You're invited to Alting</h1>
+  <p>Invite code: <span class="code-pill">{safe_code}</span></p>
+  <h2>Join in Terminal (Linux / Omarchy / macOS)</h2>
+  <pre><code id="cmd-join">alting join &lt;this-url&gt;</code></pre>
+  <h2>Need to install Alting first?</h2>
+  <pre><code>curl -fsSL https://raw.githubusercontent.com/jlugner/alting/main/scripts/install.sh | bash</code></pre>
+  <h2>macOS Desktop App</h2>
+  <pre><code>curl -fsSL https://raw.githubusercontent.com/jlugner/alting/main/scripts/install-mac.sh | bash</code></pre>
+</main>
+<script>
+  document.getElementById("cmd-join").textContent = "alting join " + window.location.href;
+</script>
+</body>
+</html>"#
+    );
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"))],
+        html,
+    )
+}
+
 pub async fn bootstrap_owner(
     State(state): State<AppState>,
     Json(req): Json<BootstrapOwnerRequest>,

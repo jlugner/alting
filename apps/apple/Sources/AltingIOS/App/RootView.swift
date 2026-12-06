@@ -73,7 +73,7 @@ private struct WorkspaceShell: View {
                     }
                 }
             } else {
-                NavigationSplitView {
+                NavigationSplitView(columnVisibility: $uiState.splitColumnVisibility) {
                     SidebarView(appModel: appModel, workspace: workspace, uiState: uiState)
                         .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
                 } detail: {
@@ -82,6 +82,12 @@ private struct WorkspaceShell: View {
                     }
                 }
             }
+        }
+        .onAppear {
+            uiState.isCompactLayout = sizeClass == .compact
+        }
+        .onChange(of: sizeClass) { _, newValue in
+            uiState.isCompactLayout = newValue == .compact
         }
         .onChange(of: workspace.activeThreadRoot?.id) { _, newValue in
             if newValue != nil {

@@ -27,6 +27,11 @@ cargo run -p xtask --offline -- build-mac-app
 
 # 5. Build the iOS Simulator app target/AltingIOS.app (needs: rustup target add aarch64-apple-ios aarch64-apple-ios-sim)
 cargo run -p xtask --offline -- build-ios-app
+
+# 6. Signed build for a physical iPhone/iPad → target/AltingIOS-device.app (needs a provisioning profile for
+#    dev.alting.ios: build any Xcode app with that bundle ID + automatic signing once; override with ALTING_IOS_PROFILE)
+cargo run -p xtask --offline -- build-ios-app --device --release
+xcrun devicectl device install app --device <udid> target/AltingIOS-device.app
 ```
 
 ## Live UI Inspection, Driving & Benchmarking (`alting ui` + `alting bench`)

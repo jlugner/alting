@@ -13,6 +13,9 @@ struct InspectorContent: View {
             NavigationStack {
                 panel
                     .toolbar {
+                        // iPadOS merges inspector toolbar items into the main bar even while the
+                        // inspector is closed, so only offer Close while it is open.
+                        if uiState.inspectorMode != .hidden {
                         ToolbarItem(placement: .topBarTrailing) {
                             Button {
                                 uiState.closeInspector(in: workspace)
@@ -24,6 +27,7 @@ struct InspectorContent: View {
                                     .background(Color(uiColor: .tertiarySystemFill), in: Circle())
                             }
                             .accessibilityLabel("Close")
+                        }
                         }
                     }
             }

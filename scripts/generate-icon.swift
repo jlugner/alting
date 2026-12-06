@@ -11,6 +11,7 @@ let cwd = URL(fileURLWithPath: fileManager.currentDirectoryPath)
 let resourcesDir = cwd.appendingPathComponent("apps/apple/Resources", isDirectory: true)
 let icnsOut = resourcesDir.appendingPathComponent("AppIcon.icns")
 let previewOut = resourcesDir.appendingPathComponent("AppIcon-preview.png")
+let iosOut = resourcesDir.appendingPathComponent("AppIcon-ios.png")
 
 try fileManager.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
 
@@ -215,7 +216,9 @@ func makeMergedAnsuzPath(expand: CGFloat = 0) -> CGPath {
     return combined
 }
 
-func renderIcon(pixelSize: Int) -> Data? {
+/// `fullBleed`: iOS variant. The squircle's interior fills the square canvas with no transparency,
+/// shadow, or rim, because iOS applies its own mask.
+func renderIcon(pixelSize: Int, fullBleed: Bool = false) -> Data? {
     let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     guard let ctx = CGContext(
         data: nil,
@@ -233,20 +236,30 @@ func renderIcon(pixelSize: Int) -> Data? {
     ctx.setAllowsAntialiasing(true)
     ctx.setShouldAntialias(true)
 
-    let scale = CGFloat(pixelSize) / 1024.0
-    ctx.scaleBy(x: scale, y: scale)
-
     // 1. Apple HIG 824x824 centered squircle inside 1024x1024 transparent canvas
     let squircleRect = CGRect(x: 100, y: 100, width: 824, height: 824)
-    let squirclePath = makeContinuousRoundedRectPath(squircleRect, radius: 185)
+    let squirclePath = fullBleed
+        ? CGPath(rect: squircleRect, transform: nil)
+        : makeContinuousRoundedRectPath(squircleRect, radius: 185)
+
+    if fullBleed {
+        let scale = CGFloat(pixelSize) / squircleRect.width
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: -squircleRect.minX, y: -squircleRect.minY)
+    } else {
+        let scale = CGFloat(pixelSize) / 1024.0
+        ctx.scaleBy(x: scale, y: scale)
+    }
 
     // Soft outer drop shadow
     ctx.saveGState()
+    if !fullBleed {
     ctx.setShadow(
         offset: CGSize(width: 0, height: -14),
         blur: 32,
         color: CGColor(srgbRed: 0.01, green: 0.01, blue: 0.03, alpha: 0.54)
     )
+    }
     ctx.addPath(squirclePath)
     ctx.setFillColor(color(0x11141C))
     ctx.fillPath()
@@ -360,6 +373,7 @@ func renderIcon(pixelSize: Int) -> Data? {
     ctx.restoreGState()
 
     // Warm bronze specular rim bevel around the squircle
+    if !fullBleed {
     ctx.saveGState()
     let rimPath = makeContinuousRoundedRectPath(squircleRect.insetBy(dx: 2.5, dy: 2.5), radius: 182)
     ctx.addPath(rimPath)
@@ -379,6 +393,7 @@ func renderIcon(pixelSize: Int) -> Data? {
         options: []
     )
     ctx.restoreGState()
+    }
 
     ctx.restoreGState() // End squircle clip
 
@@ -417,6 +432,12 @@ guard let previewData = renderIcon(pixelSize: 512) else {
 }
 try previewData.write(to: previewOut)
 
+guard let iosData = renderIcon(pixelSize: 1024, fullBleed: true) else {
+    fputs("Failed to render AppIcon-ios.png\n", stderr)
+    exit(1)
+}
+try iosData.write(to: iosOut)
+
 let process = Process()
 process.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
 process.arguments = ["-c", "icns", iconsetDir.path, "-o", icnsOut.path]
@@ -430,3 +451,4 @@ if process.terminationStatus != 0 {
 
 print("Generated \(icnsOut.path)")
 print("Generated \(previewOut.path)")
+print("Generated \(iosOut.path)")
