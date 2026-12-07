@@ -1105,7 +1105,7 @@ fn draw_footer(frame: &mut Frame, state: &AppState, area: Rect) {
 
     let hint = match state.focus {
         FocusPane::Composer | FocusPane::InspectorComposer => {
-            " INSERT  ·  Enter send  ·  Esc navigate  ·  Ctrl+K jump  ·  Ctrl+B sidebar  ·  Ctrl+C quit"
+            " INSERT  ·  Enter send  ·  Alt+Enter newline  ·  Esc navigate  ·  Ctrl+K jump  ·  Ctrl+B sidebar  ·  Ctrl+C quit"
         }
         FocusPane::Sidebar => {
             " SIDEBAR  ·  j/k move  ·  Enter open  ·  c new channel  ·  l timeline  ·  Ctrl+B hide"
@@ -1562,7 +1562,7 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
         }
         Modal::Update => draw_update_modal(frame, state, area),
         Modal::Help => {
-            let rect = centered_rect(62, 26, area);
+            let rect = centered_rect(62, 28, area);
             frame.render_widget(Clear, rect);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -1578,6 +1578,10 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 ("  Ctrl+B", "Toggle sidebar (auto-hides < 76 cols)"),
                 ("  Alt+↑ / Alt+↓", "Previous / next channel"),
                 ("  Ctrl+C / q", "Quit cleanly"),
+                ("", ""),
+                ("Composer (insert mode)", ""),
+                ("  Alt/Shift+Enter", "New line (Option+Enter on Mac)"),
+                ("  Ctrl+J", "New line in any terminal"),
                 ("", ""),
                 ("Navigation (Normal mode — press Esc from composer)", ""),
                 ("  h / j / k / l", "Move across panes & messages"),

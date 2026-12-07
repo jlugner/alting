@@ -3164,6 +3164,8 @@ mod tests {
         assert!(help.contains("ctrl+u / U"));
         assert!(help.contains("Add a bot"));
         assert!(help.contains("Invite a human"));
+        assert!(help.contains("New line"));
+        assert!(help.contains("Esc / ?"));
 
         state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal {
             query: "gen".to_string(),
@@ -3206,6 +3208,7 @@ mod tests {
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let current = buffer_text(&term);
         assert!(!current.contains("ctrl+u: update"));
+        assert!(current.contains("Alt+Enter newline"));
 
         state.available_update = Some("v0.1.9".to_string());
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
