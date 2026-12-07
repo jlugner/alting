@@ -1,12 +1,14 @@
 use alting_protocol::{
-    AgentConfigView, ChannelId, ChannelKind, ChannelView, EventEnvelope, InteractivePromptView,
-    MessageBlock, MessageId, MessageView, PrincipalId, PrincipalKind, PrincipalView, PromptId,
-    PromptOption, PromptStyle, SearchHit,
+    AgentConfigView, AgentInvokePolicy, AgentReadScope, ChannelId, ChannelKind, ChannelView,
+    CreateAgentRequest, EventEnvelope, InteractivePromptView, MessageBlock, MessageId, MessageView,
+    PrincipalId, PrincipalKind, PrincipalView, PromptId, PromptOption, PromptStyle, SearchHit,
+    UpdateAgentRequest,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const QUICK_EMOJIS: [&str; 4] = ["👀", "✅", "👍", "🚀"];
+pub const SECRET_COPY_NOTE: &str = "Copy this now, it won't be shown again.";
 pub const COMPACT_COLLAPSE_COLS: u16 = 76;
 pub const COMPACT_EXPAND_COLS: u16 = 82;
 pub const INSPECTOR_OVERLAY_COLS: u16 = 104;
@@ -487,6 +489,255 @@ impl Default for CreateChannelModal {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddBotMode {
+    Create,
+    AddExisting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddBotField {
+    Handle,
+    DisplayName,
+    InvokePolicy,
+    WebhookUrl,
+    WebhookSecret,
+}
+
+const ADD_BOT_FIELDS: [AddBotField; 5] = [
+    AddBotField::Handle,
+    AddBotField::DisplayName,
+    AddBotField::InvokePolicy,
+    AddBotField::WebhookUrl,
+    AddBotField::WebhookSecret,
+];
+
+impl AddBotField {
+    pub fn next(self) -> Self {
+        let idx = ADD_BOT_FIELDS
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0);
+        ADD_BOT_FIELDS[(idx + 1) % ADD_BOT_FIELDS.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = ADD_BOT_FIELDS
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0);
+        ADD_BOT_FIELDS[(idx + ADD_BOT_FIELDS.len() - 1) % ADD_BOT_FIELDS.len()]
+    }
+}
+
+pub fn cycle_invoke_policy(policy: AgentInvokePolicy) -> AgentInvokePolicy {
+    match policy {
+        AgentInvokePolicy::OwnerOnly => AgentInvokePolicy::Trusted,
+        AgentInvokePolicy::Trusted => AgentInvokePolicy::Everyone,
+        AgentInvokePolicy::Everyone => AgentInvokePolicy::OwnerOnly,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AddBotForm {
+    pub mode: AddBotMode,
+    pub handle: String,
+    pub display_name: String,
+    pub invoke_policy: AgentInvokePolicy,
+    pub webhook_url: String,
+    pub webhook_secret: String,
+    pub active_field: AddBotField,
+    pub existing_index: usize,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+impl Default for AddBotForm {
+    fn default() -> Self {
+        Self {
+            mode: AddBotMode::Create,
+            handle: String::new(),
+            display_name: String::new(),
+            invoke_policy: AgentInvokePolicy::Everyone,
+            webhook_url: String::new(),
+            webhook_secret: String::new(),
+            active_field: AddBotField::Handle,
+            existing_index: 0,
+            submitting: false,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BotCreateSubmission {
+    pub request: CreateAgentRequest,
+    pub webhook_url: Option<String>,
+    pub webhook_secret: Option<String>,
+}
+
+impl BotCreateSubmission {
+    pub fn webhook_update(&self) -> Option<UpdateAgentRequest> {
+        if self.webhook_url.is_none() && self.webhook_secret.is_none() {
+            return None;
+        }
+        Some(UpdateAgentRequest {
+            webhook_url: self.webhook_url.clone().map(Some),
+            webhook_secret: self.webhook_secret.clone().map(Some),
+            ..Default::default()
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddExistingBot {
+    pub channel_ref: String,
+    pub principal_id: PrincipalId,
+}
+
+impl AddBotForm {
+    pub fn set_mode(&mut self, mode: AddBotMode) {
+        self.mode = mode;
+        self.error = None;
+    }
+
+    pub fn cycle_policy(&mut self) {
+        self.invoke_policy = cycle_invoke_policy(self.invoke_policy);
+    }
+
+    pub fn move_existing(&mut self, delta: isize, len: usize) {
+        if len == 0 {
+            self.existing_index = 0;
+            return;
+        }
+        let len = len as isize;
+        let cur = self.existing_index as isize;
+        self.existing_index = ((cur + delta).rem_euclid(len)) as usize;
+    }
+
+    pub fn text_field_mut(&mut self) -> Option<&mut String> {
+        match self.active_field {
+            AddBotField::Handle => Some(&mut self.handle),
+            AddBotField::DisplayName => Some(&mut self.display_name),
+            AddBotField::WebhookUrl => Some(&mut self.webhook_url),
+            AddBotField::WebhookSecret => Some(&mut self.webhook_secret),
+            AddBotField::InvokePolicy => None,
+        }
+    }
+
+    pub fn create_submission(&self) -> Result<BotCreateSubmission, String> {
+        let handle = self.handle.trim().trim_start_matches('@').to_string();
+        if handle.is_empty() {
+            return Err("Handle is required".to_string());
+        }
+        let display_name = {
+            let trimmed = self.display_name.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        Ok(BotCreateSubmission {
+            request: CreateAgentRequest {
+                handle,
+                display_name,
+                description: None,
+                read_scope: AgentReadScope::AllPublic,
+                invoke_policy: self.invoke_policy,
+                trusted_callers: None,
+                scopes: None,
+            },
+            webhook_url: nonempty_trim(&self.webhook_url),
+            webhook_secret: nonempty_trim(&self.webhook_secret),
+        })
+    }
+
+    pub fn add_existing(
+        &self,
+        channel: Option<&ChannelView>,
+        agents: &[AgentConfigView],
+    ) -> Result<AddExistingBot, String> {
+        let channel = channel.ok_or_else(|| "Select a channel first".to_string())?;
+        if agents.is_empty() {
+            return Err("No bots yet. Create one first.".to_string());
+        }
+        let index = self.existing_index.min(agents.len() - 1);
+        let agent = &agents[index];
+        Ok(AddExistingBot {
+            channel_ref: channel_ref(channel),
+            principal_id: agent.principal.id.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum AddBotModal {
+    Form(AddBotForm),
+    Token {
+        handle: String,
+        token: String,
+        webhook_error: Option<String>,
+    },
+}
+
+impl AddBotModal {
+    pub fn show_token(handle: String, token: String, webhook_error: Option<String>) -> Self {
+        Self::Token {
+            handle,
+            token,
+            webhook_error,
+        }
+    }
+
+    pub fn apply_server_error(&mut self, message: String) {
+        if let Self::Form(form) = self {
+            form.submitting = false;
+            form.error = Some(message);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InviteModal {
+    Working,
+    Link { url: String },
+    Failed { message: String },
+}
+
+impl InviteModal {
+    pub fn from_code(server_url: &str, code: &str) -> Self {
+        Self::Link {
+            url: crate::invite_link::format_invite_link(server_url, code),
+        }
+    }
+
+    pub fn fail(message: impl Into<String>) -> Self {
+        Self::Failed {
+            message: message.into(),
+        }
+    }
+}
+
+fn nonempty_trim(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn channel_ref(channel: &ChannelView) -> String {
+    channel
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| name.to_ascii_lowercase())
+        .unwrap_or_else(|| channel.id.as_str().to_string())
+}
+
 #[derive(Debug, Clone)]
 pub struct PromptResolveModal {
     pub prompt_id: PromptId,
@@ -507,6 +758,8 @@ pub enum Modal {
     Login(LoginModal),
     QuickSwitcher(QuickSwitcherModal),
     CreateChannel(CreateChannelModal),
+    AddBot(AddBotModal),
+    Invite(InviteModal),
     PromptResolve(PromptResolveModal),
     Help,
 }
@@ -1331,4 +1584,190 @@ fn local_utc_offset_secs() -> i64 {
 #[cfg(not(unix))]
 fn local_utc_offset_secs() -> i64 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent(handle: &str) -> AgentConfigView {
+        AgentConfigView {
+            principal: PrincipalView {
+                id: PrincipalId::new_agent(),
+                kind: PrincipalKind::Agent,
+                handle: handle.to_string(),
+                display_name: handle.to_string(),
+                avatar_url: None,
+                bio: String::new(),
+                owner_human_id: None,
+                created_at: 0,
+            },
+            owner_human_id: PrincipalId::new_human(),
+            description: String::new(),
+            read_scope: AgentReadScope::AllPublic,
+            invoke_policy: AgentInvokePolicy::Everyone,
+            max_auto_turns: 4,
+            is_active: true,
+        }
+    }
+
+    fn channel(name: Option<&str>) -> ChannelView {
+        ChannelView {
+            id: ChannelId::new(),
+            kind: ChannelKind::Public,
+            name: name.map(str::to_string),
+            topic: String::new(),
+            description: String::new(),
+            is_archived: false,
+            is_member: true,
+            created_by: PrincipalId::new_human(),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn create_bot_uses_cli_defaults_and_rejects_a_blank_handle() {
+        let mut form = AddBotForm::default();
+        assert_eq!(form.invoke_policy, AgentInvokePolicy::Everyone);
+        assert_eq!(form.create_submission().unwrap_err(), "Handle is required");
+
+        form.handle = "  @Deploy  ".to_string();
+        form.display_name = "   ".to_string();
+        let submission = form.create_submission().unwrap();
+        assert_eq!(submission.request.handle, "Deploy");
+        assert_eq!(submission.request.display_name, None);
+        assert_eq!(
+            submission.request.invoke_policy,
+            AgentInvokePolicy::Everyone
+        );
+        assert_eq!(submission.request.read_scope, AgentReadScope::AllPublic);
+        assert!(submission.webhook_update().is_none());
+    }
+
+    #[test]
+    fn invoke_policy_cycles_and_webhook_fields_are_optional() {
+        let mut form = AddBotForm::default();
+        form.cycle_policy();
+        assert_eq!(form.invoke_policy, AgentInvokePolicy::OwnerOnly);
+        form.cycle_policy();
+        assert_eq!(form.invoke_policy, AgentInvokePolicy::Trusted);
+        form.cycle_policy();
+        assert_eq!(form.invoke_policy, AgentInvokePolicy::Everyone);
+
+        assert_eq!(AddBotField::Handle.next(), AddBotField::DisplayName);
+        assert_eq!(AddBotField::Handle.prev(), AddBotField::WebhookSecret);
+
+        form.handle = "deploy".to_string();
+        form.display_name = " Deploy bot ".to_string();
+        form.webhook_url = " https://hooks.example/alting ".to_string();
+        let submission = form.create_submission().unwrap();
+        assert_eq!(
+            submission.request.display_name.as_deref(),
+            Some("Deploy bot")
+        );
+        let update = submission.webhook_update().unwrap();
+        assert_eq!(
+            update.webhook_url,
+            Some(Some("https://hooks.example/alting".to_string()))
+        );
+        assert_eq!(update.webhook_secret, None);
+        assert!(update.invoke_policy.is_none());
+
+        form.webhook_url.clear();
+        form.webhook_secret = " top-secret ".to_string();
+        let secret_only = form.create_submission().unwrap().webhook_update().unwrap();
+        assert_eq!(secret_only.webhook_url, None);
+        assert_eq!(
+            secret_only.webhook_secret,
+            Some(Some("top-secret".to_string()))
+        );
+    }
+
+    #[test]
+    fn token_phase_keeps_the_token_when_a_later_error_arrives() {
+        let mut modal = AddBotModal::show_token(
+            "deploy".to_string(),
+            "bot-token-once".to_string(),
+            Some("server returned 403 (forbidden): only the bot's owner can update its configuration".to_string()),
+        );
+        modal.apply_server_error("server returned 500 (internal): unrelated".to_string());
+        match modal {
+            AddBotModal::Token {
+                token,
+                webhook_error,
+                ..
+            } => {
+                assert_eq!(token, "bot-token-once");
+                assert!(webhook_error.unwrap().contains("only the bot's owner"));
+            }
+            AddBotModal::Form(_) => panic!("token must stay visible"),
+        }
+    }
+
+    #[test]
+    fn server_error_returns_the_create_form() {
+        let mut modal = AddBotModal::Form(AddBotForm {
+            submitting: true,
+            ..AddBotForm::default()
+        });
+        let message = "server returned 403 (forbidden): only human accounts can create bots";
+        modal.apply_server_error(message.to_string());
+        match modal {
+            AddBotModal::Form(form) => {
+                assert!(!form.submitting);
+                assert_eq!(form.error.as_deref(), Some(message));
+            }
+            AddBotModal::Token { .. } => panic!("form stays open on create failure"),
+        }
+    }
+
+    #[test]
+    fn add_existing_bot_targets_the_selected_channel_member() {
+        let mut form = AddBotForm {
+            mode: AddBotMode::AddExisting,
+            ..AddBotForm::default()
+        };
+        let agents = vec![agent("agy"), agent("deploy")];
+        assert_eq!(
+            form.add_existing(None, &agents).unwrap_err(),
+            "Select a channel first"
+        );
+        assert_eq!(
+            form.add_existing(Some(&channel(Some("general"))), &[])
+                .unwrap_err(),
+            "No bots yet. Create one first."
+        );
+
+        form.move_existing(1, agents.len());
+        form.move_existing(1, agents.len());
+        assert_eq!(form.existing_index, 0);
+        form.move_existing(-1, agents.len());
+        assert_eq!(form.existing_index, 1);
+
+        let named = channel(Some("General"));
+        let add = form.add_existing(Some(&named), &agents).unwrap();
+        assert_eq!(add.channel_ref, "general");
+        assert_eq!(add.principal_id, agents[1].principal.id);
+
+        let unnamed = channel(None);
+        let by_id = form.add_existing(Some(&unnamed), &agents).unwrap();
+        assert_eq!(by_id.channel_ref, unnamed.id.as_str());
+    }
+
+    #[test]
+    fn invite_link_is_the_server_join_url_and_keeps_the_server_error() {
+        let link = InviteModal::from_code("http://127.0.0.1:8080/", "alt_inv_abc");
+        match link {
+            InviteModal::Link { url } => {
+                assert_eq!(url, "http://127.0.0.1:8080/join/alt_inv_abc");
+            }
+            _ => panic!("invite result is the join link"),
+        }
+        let message =
+            "server returned 403 (forbidden): only human accounts can create workspace invites";
+        match InviteModal::fail(message) {
+            InviteModal::Failed { message: got } => assert_eq!(got, message),
+            _ => panic!("failed invite keeps the server message"),
+        }
+    }
 }

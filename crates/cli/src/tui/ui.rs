@@ -1,7 +1,8 @@
 use crate::tui::state::{
-    channel_display_name, format_bytes, format_timestamp_hm, AppState, AuthMode, ComposerState,
-    ConnectionState, CreateChannelField, FocusPane, InspectorKind, LoginField, Modal, QuickItem,
-    SidebarEntry, INSPECTOR_OVERLAY_COLS,
+    channel_display_name, format_bytes, format_timestamp_hm, AddBotField, AddBotForm, AddBotModal,
+    AddBotMode, AppState, AuthMode, ComposerState, ConnectionState, CreateChannelField, FocusPane,
+    InspectorKind, InviteModal, LoginField, Modal, QuickItem, SidebarEntry, INSPECTOR_OVERLAY_COLS,
+    SECRET_COPY_NOTE,
 };
 use alting_protocol::{
     ChannelKind, ChecklistStatus, MessageBlock, MessageView, PrincipalKind, TraceStatus,
@@ -1427,6 +1428,8 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             }
             frame.render_widget(Paragraph::new(lines), inner);
         }
+        Modal::AddBot(modal) => draw_add_bot_modal(frame, state, modal, area),
+        Modal::Invite(modal) => draw_invite_modal(frame, modal, area),
         Modal::PromptResolve(p) => {
             let h = (p.options.len() as u16 + 7).min(area.height.saturating_sub(4));
             let rect = centered_rect(58, h, area);
@@ -1484,7 +1487,7 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         }
         Modal::Help => {
-            let rect = centered_rect(58, 23, area);
+            let rect = centered_rect(62, 26, area);
             frame.render_widget(Clear, rect);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -1511,6 +1514,8 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 ("  a (on prompt)", "Resolve interactive agent prompt"),
                 ("  o", "Download & open attachment"),
                 ("  c", "Create new channel"),
+                ("  b", "Add a bot"),
+                ("  n", "Invite a human"),
                 ("  U", "Update & restart alting"),
                 ("", ""),
                 ("  Esc / ?", "Close help"),
@@ -1531,6 +1536,280 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             frame.render_widget(Paragraph::new(lines), inner);
         }
     }
+}
+
+fn draw_add_bot_modal(frame: &mut Frame, state: &AppState, modal: &AddBotModal, area: Rect) {
+    match modal {
+        AddBotModal::Token {
+            handle,
+            token,
+            webhook_error,
+        } => {
+            let height = if webhook_error.is_some() { 16 } else { 12 };
+            let rect = centered_rect(68, height, area);
+            let inner = open_modal(frame, rect, " Bot token ");
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!(" Created @{handle}"),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!(" {token}"),
+                    Style::default().fg(ACCENT),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!(" {SECRET_COPY_NOTE}"),
+                    Style::default().fg(WARN_COLOR),
+                )),
+            ];
+            if let Some(err) = webhook_error {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!(" Webhook was not saved: {err}"),
+                    Style::default().fg(ERR_COLOR),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                " Enter or Esc closes this. The token is not shown again.",
+                Style::default().fg(FG_MUTED),
+            )));
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+        AddBotModal::Form(form) => {
+            let height = if form.mode == AddBotMode::AddExisting {
+                16
+            } else {
+                18
+            };
+            let rect = centered_rect(64, height, area);
+            let inner = open_modal(frame, rect, " Add bot ");
+            let sections = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(2),
+                    Constraint::Min(4),
+                    Constraint::Length(3),
+                ])
+                .split(inner);
+            frame.render_widget(Paragraph::new(add_bot_tabs(form)), sections[0]);
+            let body = match form.mode {
+                AddBotMode::Create => create_bot_lines(form, sections[1].width),
+                AddBotMode::AddExisting => existing_bot_lines(state, form),
+            };
+            frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), sections[1]);
+            let status = if let Some(err) = &form.error {
+                Line::from(Span::styled(
+                    format!(" {err}"),
+                    Style::default().fg(ERR_COLOR),
+                ))
+            } else if form.submitting {
+                Line::from(Span::styled(" Working…", Style::default().fg(FG_MUTED)))
+            } else if form.mode == AddBotMode::Create {
+                Line::from(Span::styled(
+                    " Tab next  ·  Space policy  ·  Enter create  ·  Esc cancel",
+                    Style::default().fg(FG_MUTED),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    " j/k choose  ·  Enter add to channel  ·  Esc cancel",
+                    Style::default().fg(FG_MUTED),
+                ))
+            };
+            frame.render_widget(
+                Paragraph::new(status).wrap(Wrap { trim: false }),
+                sections[2],
+            );
+        }
+    }
+}
+
+fn add_bot_tabs(form: &AddBotForm) -> Line<'static> {
+    let create = form.mode == AddBotMode::Create;
+    let tab = |active: bool, label: &'static str| {
+        let style = if active {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(FG_MUTED)
+        };
+        let text = if active {
+            format!("[ {label} ]")
+        } else {
+            format!("  {label}  ")
+        };
+        Span::styled(text, style)
+    };
+    Line::from(vec![
+        Span::raw(" "),
+        tab(create, "Create bot"),
+        Span::raw("   "),
+        tab(!create, "Add existing"),
+    ])
+}
+
+fn create_bot_lines(form: &AddBotForm, width: u16) -> Vec<Line<'static>> {
+    let value_max = width.saturating_sub(16) as usize;
+    let fit = |value: &str| -> String {
+        let chars: Vec<char> = value.chars().collect();
+        if value_max == 0 || chars.len() <= value_max {
+            return value.to_string();
+        }
+        let tail: String = chars[chars.len().saturating_sub(value_max.saturating_sub(1))..]
+            .iter()
+            .collect();
+        format!("…{tail}")
+    };
+    let row = |label: &str, value: String, active: bool| {
+        Line::from(vec![
+            Span::styled(if active { "▎" } else { " " }, Style::default().fg(ACCENT)),
+            Span::styled(format!(" {label:<12}"), Style::default().fg(FG_MUTED)),
+            Span::styled(
+                value,
+                if active {
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(FG_PRIMARY)
+                },
+            ),
+        ])
+    };
+    let secret = "•".repeat(form.webhook_secret.chars().count());
+    vec![
+        row(
+            "Handle",
+            fit(&form.handle),
+            form.active_field == AddBotField::Handle,
+        ),
+        Line::from(""),
+        row(
+            "Display name",
+            fit(&form.display_name),
+            form.active_field == AddBotField::DisplayName,
+        ),
+        Line::from(""),
+        row(
+            "Invoke",
+            format!("{} (Space)", form.invoke_policy.as_str()),
+            form.active_field == AddBotField::InvokePolicy,
+        ),
+        Line::from(""),
+        row(
+            "Webhook URL",
+            fit(&form.webhook_url),
+            form.active_field == AddBotField::WebhookUrl,
+        ),
+        Line::from(""),
+        row(
+            "Webhook secret",
+            fit(&secret),
+            form.active_field == AddBotField::WebhookSecret,
+        ),
+    ]
+}
+
+fn existing_bot_lines(state: &AppState, form: &AddBotForm) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(Span::styled(
+        " Add a bot you already created to the current channel.",
+        Style::default().fg(FG_MUTED),
+    ))];
+    if state.agents.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(" No bots yet. Switch left to create one."));
+        return lines;
+    }
+    let selected = form.existing_index.min(state.agents.len() - 1);
+    for (idx, agent) in state.agents.iter().enumerate().take(8) {
+        let active = idx == selected;
+        lines.push(Line::from(vec![
+            Span::styled(if active { "▎" } else { " " }, Style::default().fg(ACCENT)),
+            Span::styled(
+                format!(" @{}", agent.principal.handle),
+                if active {
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(FG_PRIMARY)
+                },
+            ),
+        ]));
+    }
+    lines
+}
+
+fn draw_invite_modal(frame: &mut Frame, modal: &InviteModal, area: Rect) {
+    match modal {
+        InviteModal::Working => {
+            let rect = centered_rect(52, 7, area);
+            let inner = open_modal(frame, rect, " Invite a human ");
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(""),
+                    Line::from(" Creating an invite link…"),
+                    Line::from(""),
+                    Line::from(Span::styled(" Esc cancel", Style::default().fg(FG_MUTED))),
+                ]),
+                inner,
+            );
+        }
+        InviteModal::Link { url } => {
+            let rect = centered_rect(68, 10, area);
+            let inner = open_modal(frame, rect, " Invite link ");
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(""),
+                    Line::from(Span::styled(format!(" {url}"), Style::default().fg(ACCENT))),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        format!(" {SECRET_COPY_NOTE}"),
+                        Style::default().fg(WARN_COLOR),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        " Enter or Esc closes this.",
+                        Style::default().fg(FG_MUTED),
+                    )),
+                ])
+                .wrap(Wrap { trim: false }),
+                inner,
+            );
+        }
+        InviteModal::Failed { message } => {
+            let rect = centered_rect(64, 9, area);
+            let inner = open_modal(frame, rect, " Invite a human ");
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        format!(" {message}"),
+                        Style::default().fg(ERR_COLOR),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        " Enter retry  ·  Esc cancel",
+                        Style::default().fg(FG_MUTED),
+                    )),
+                ])
+                .wrap(Wrap { trim: false }),
+                inner,
+            );
+        }
+    }
+}
+
+fn open_modal(frame: &mut Frame, rect: Rect, title: &str) -> Rect {
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(
+            title.to_string(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    inner
 }
 
 fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
