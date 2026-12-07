@@ -3372,4 +3372,54 @@ mod tests {
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         assert!(buffer_text(&term).contains("updated to v0.1.11, reloading..."));
     }
+
+    fn open_thread_composer(state: &mut AppState) {
+        state.inspector = Some(InspectorKind::Thread);
+        state.active_thread_root = state.messages.first().cloned();
+        state.focus = FocusPane::InspectorComposer;
+    }
+
+    #[test]
+    fn composer_shows_text_past_the_first_line_and_scrolls_to_the_cursor() {
+        let mut state = sample_state();
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+        open_thread_composer(&mut state);
+        state.thread_composer.set_text(format!(
+            "wrapstart {} WRAP_END",
+            "x".repeat(80)
+        ));
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let wrapped = buffer_text(&term);
+        assert!(
+            wrapped.contains("WRAP_END"),
+            "thread composer clipped the wrapped tail:\n{wrapped}"
+        );
+
+        let mut lines = vec!["THREAD_TOP".to_string()];
+        for i in 1..11 {
+            lines.push(format!("thread-mid-{i:02}"));
+        }
+        lines.push("THREAD_END".to_string());
+        state.thread_composer.set_text(lines.join("\n"));
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let scrolled = buffer_text(&term);
+        assert!(
+            scrolled.contains("THREAD_END"),
+            "thread composer hid the cursor line:\n{scrolled}"
+        );
+        assert!(
+            !scrolled.contains("THREAD_TOP"),
+            "thread composer stayed pinned to the first lines:\n{scrolled}"
+        );
+
+        state.focus = FocusPane::Composer;
+        state.composer.set_text(format!("mainstart {} MAIN_END", "y".repeat(80)));
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let main_wrapped = buffer_text(&term);
+        assert!(
+            main_wrapped.contains("MAIN_END"),
+            "channel composer clipped the wrapped tail:\n{main_wrapped}"
+        );
+    }
 }
