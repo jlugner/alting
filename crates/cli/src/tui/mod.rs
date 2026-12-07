@@ -14,11 +14,14 @@ use clap::Args;
 use crossterm::{
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, EventStream, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
-        MouseEventKind,
+        Event, EventStream, KeyCode, KeyEvent, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+        MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{
+        disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, EnterAlternateScreen,
+        LeaveAlternateScreen,
+    },
 };
 use futures_util::StreamExt;
 use ratatui::{backend::CrosstermBackend, Terminal};
@@ -120,6 +123,7 @@ enum BackendMsg {
 
 struct TerminalGuard {
     mouse_enabled: bool,
+    keyboard_enhanced: bool,
     restore_screen: bool,
 }
 
@@ -131,8 +135,18 @@ impl TerminalGuard {
         if enable_mouse {
             execute!(stdout, EnableMouseCapture)?;
         }
+        // Lets kitty-protocol terminals report Option/Shift+Enter as CSI 13;3u / 13;2u
+        // instead of a bare CR.
+        let keyboard_enhanced = matches!(supports_keyboard_enhancement(), Ok(true));
+        if keyboard_enhanced {
+            execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
         Ok(Self {
             mouse_enabled: enable_mouse,
+            keyboard_enhanced,
             restore_screen: true,
         })
     }
@@ -143,6 +157,9 @@ impl TerminalGuard {
         let mut stdout = io::stdout();
         if self.mouse_enabled {
             let _ = execute!(stdout, DisableMouseCapture);
+        }
+        if self.keyboard_enhanced {
+            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
         }
         let _ = execute!(stdout, DisableBracketedPaste);
     }
@@ -157,6 +174,9 @@ impl Drop for TerminalGuard {
         let mut stdout = io::stdout();
         if self.mouse_enabled {
             let _ = execute!(stdout, DisableMouseCapture);
+        }
+        if self.keyboard_enhanced {
+            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
         }
         let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
     }
