@@ -215,6 +215,7 @@ impl ComposerState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthMode {
     SignIn,
+    CreateOwner,
     Register,
 }
 
@@ -225,6 +226,15 @@ pub enum LoginField {
     Username,
     DisplayName,
     Password,
+    ConfirmPassword,
+}
+
+pub fn sign_in_failure_message(api_message: &str, bootstrapped: Option<bool>) -> String {
+    if bootstrapped == Some(false) && api_message.contains("invalid username or password") {
+        "this server has no owner yet; create one".to_string()
+    } else {
+        api_message.to_string()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +245,8 @@ pub struct LoginModal {
     pub username: String,
     pub display_name: String,
     pub password: String,
+    pub confirm_password: String,
+    pub bootstrapped: Option<bool>,
     pub active_field: LoginField,
     pub submitting: bool,
     pub error: Option<String>,
@@ -256,6 +268,8 @@ impl LoginModal {
             username: default_user.unwrap_or_default(),
             display_name: String::new(),
             password: String::new(),
+            confirm_password: String::new(),
+            bootstrapped: None,
             active_field,
             submitting: false,
             error: None,
@@ -277,6 +291,8 @@ impl LoginModal {
             username: String::new(),
             display_name: String::new(),
             password: String::new(),
+            confirm_password: String::new(),
+            bootstrapped: None,
             active_field,
             submitting: false,
             error: None,
@@ -290,19 +306,44 @@ impl LoginModal {
         self.mode = mode;
         self.error = None;
         if mode == AuthMode::SignIn
-            && matches!(self.active_field, LoginField::InviteCode | LoginField::DisplayName)
+            && matches!(
+                self.active_field,
+                LoginField::InviteCode | LoginField::DisplayName | LoginField::ConfirmPassword
+            )
         {
             self.active_field = LoginField::Username;
         } else if mode == AuthMode::Register && self.invite_code.trim().is_empty() {
             self.active_field = LoginField::InviteCode;
+        } else if !self.fields().contains(&self.active_field) {
+            self.active_field = LoginField::Username;
         }
     }
 
-    pub fn toggle_mode(&mut self) {
-        match self.mode {
-            AuthMode::SignIn => self.set_mode(AuthMode::Register),
-            AuthMode::Register => self.set_mode(AuthMode::SignIn),
+    pub fn cycle_mode(&mut self, forward: bool) {
+        let modes = [AuthMode::SignIn, AuthMode::CreateOwner, AuthMode::Register];
+        let index = modes
+            .iter()
+            .position(|mode| *mode == self.mode)
+            .unwrap_or(0);
+        let next = if forward {
+            (index + 1) % modes.len()
+        } else {
+            (index + modes.len() - 1) % modes.len()
+        };
+        self.set_mode(modes[next]);
+    }
+
+    pub fn create_owner_local_error(&self) -> Option<String> {
+        if self.password != self.confirm_password {
+            return Some("passwords do not match".to_string());
         }
+        if self.url.trim().is_empty()
+            || self.username.trim().is_empty()
+            || self.password.is_empty()
+        {
+            return Some("Enter server URL, username, and password.".to_string());
+        }
+        None
     }
 
     /// If an invite link (e.g. `https://host/join/CODE`) was pasted into the server field,
@@ -326,6 +367,13 @@ impl LoginModal {
     pub fn fields(&self) -> &'static [LoginField] {
         match self.mode {
             AuthMode::SignIn => &[LoginField::Url, LoginField::Username, LoginField::Password],
+            AuthMode::CreateOwner => &[
+                LoginField::Url,
+                LoginField::Username,
+                LoginField::DisplayName,
+                LoginField::Password,
+                LoginField::ConfirmPassword,
+            ],
             AuthMode::Register => &[
                 LoginField::Url,
                 LoginField::InviteCode,
@@ -361,6 +409,7 @@ impl LoginModal {
             LoginField::Username => &mut self.username,
             LoginField::DisplayName => &mut self.display_name,
             LoginField::Password => &mut self.password,
+            LoginField::ConfirmPassword => &mut self.confirm_password,
         }
     }
 }
@@ -1186,4 +1235,60 @@ fn local_utc_offset_secs() -> i64 {
 #[cfg(not(unix))]
 fn local_utc_offset_secs() -> i64 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_mode_cycles_and_create_owner_lists_its_fields() {
+        let mut form = LoginModal::new("http://127.0.0.1:8080".into(), None);
+        assert_eq!(form.mode, AuthMode::SignIn);
+        form.cycle_mode(true);
+        assert_eq!(form.mode, AuthMode::CreateOwner);
+        assert_eq!(
+            form.fields(),
+            &[
+                LoginField::Url,
+                LoginField::Username,
+                LoginField::DisplayName,
+                LoginField::Password,
+                LoginField::ConfirmPassword,
+            ]
+        );
+        form.cycle_mode(true);
+        assert_eq!(form.mode, AuthMode::Register);
+        form.cycle_mode(true);
+        assert_eq!(form.mode, AuthMode::SignIn);
+        form.cycle_mode(false);
+        assert_eq!(form.mode, AuthMode::Register);
+    }
+
+    #[test]
+    fn create_owner_confirm_mismatch_does_not_require_a_server() {
+        let mut form = LoginModal::new(String::new(), None);
+        form.set_mode(AuthMode::CreateOwner);
+        form.password = "one".into();
+        form.confirm_password = "two".into();
+        assert_eq!(
+            form.create_owner_local_error().as_deref(),
+            Some("passwords do not match")
+        );
+    }
+
+    #[test]
+    fn sign_in_failure_message_rewrites_only_an_unclaimed_credential_error() {
+        let invalid = "invalid username or password";
+        assert_eq!(
+            sign_in_failure_message(invalid, Some(false)),
+            "this server has no owner yet; create one"
+        );
+        assert_eq!(sign_in_failure_message(invalid, Some(true)), invalid);
+        assert_eq!(
+            sign_in_failure_message("invite code has expired", Some(false)),
+            "invite code has expired"
+        );
+        assert_eq!(sign_in_failure_message(invalid, None), invalid);
+    }
 }

@@ -302,7 +302,15 @@ struct ServerConnectForm: View {
                 }
                 onConnected()
             } catch {
-                errorMessage = AltingFormatters.errorMessage(error)
+                let message = AltingFormatters.errorMessage(error)
+                if mode == .signIn,
+                   message.contains("invalid username or password"),
+                   await ServerClaim.isUnclaimed(serverUrl: cleanUrl) {
+                    errorMessage = ServerClaim.unclaimedSignInMessage
+                    mode = .bootstrap
+                } else {
+                    errorMessage = message
+                }
             }
             isSubmitting = false
         }

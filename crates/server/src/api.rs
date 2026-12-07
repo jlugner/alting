@@ -9,8 +9,9 @@ use crate::storage::sha256_hex;
 use crate::AppState;
 use alting_protocol::{
     AckEventsRequest, AckEventsResponse, AgentConfigView, AttachmentId, AttachmentView,
-    AuthResponse, BootstrapOwnerRequest, ChannelId, ChannelView, CreateAgentRequest,
-    CreateAgentResponse, CreateChannelRequest, CreateInviteRequest, CreateInviteResponse,
+    AuthResponse, BootstrapOwnerRequest, BootstrapStatus, ChannelId, ChannelView,
+    CreateAgentRequest, CreateAgentResponse, CreateChannelRequest, CreateInviteRequest,
+    CreateInviteResponse,
     CreatePromptRequest, InteractivePromptView, InviteView, ListAgentsResponse,
     ListChannelsResponse, ListMessagesQuery, ListMessagesResponse, ListPinsResponse,
     ListPrincipalsResponse, LoginRequest, MessageId, MessageView, OpenDmRequest, PrincipalId,
@@ -131,6 +132,24 @@ pub async fn join_invite_page(
     )
 }
 
+async fn workspace_is_claimed<'e, E>(executor: E) -> Result<bool, AppError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let row = sqlx::query("SELECT COUNT(*) AS cnt FROM human_accounts")
+        .fetch_one(executor)
+        .await?;
+    let human_count: i64 = row.try_get("cnt")?;
+    Ok(human_count > 0)
+}
+
+pub async fn bootstrap_status(
+    State(state): State<AppState>,
+) -> Result<Json<BootstrapStatus>, AppError> {
+    let bootstrapped = workspace_is_claimed(&state.pool).await?;
+    Ok(Json(BootstrapStatus { bootstrapped }))
+}
+
 pub async fn bootstrap_owner(
     State(state): State<AppState>,
     Json(req): Json<BootstrapOwnerRequest>,
@@ -153,11 +172,7 @@ pub async fn bootstrap_owner(
 
     let mut tx = state.pool.begin().await?;
 
-    let count_row = sqlx::query("SELECT COUNT(*) AS cnt FROM human_accounts")
-        .fetch_one(&mut *tx)
-        .await?;
-    let human_count: i64 = count_row.try_get("cnt")?;
-    if human_count > 0 {
+    if workspace_is_claimed(&mut *tx).await? {
         return Err(AppError::Conflict(
             "workspace already bootstrapped; register with an invite code".to_string(),
         ));

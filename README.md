@@ -29,7 +29,7 @@ alting join https://<your-alting-server>/join/<INVITE_CODE>
 alting --url https://<your-alting-server> tui
 ```
 
-On first launch without a saved token, `alting tui` opens a built-in **Sign In / Join with Invite** modal and saves credentials to `~/.config/alting/config.toml` (so subsequent runs only need `alting` or `alting tui`).
+On first launch without a saved token, `alting tui` opens a Sign In, Create owner, and Join with Invite modal and saves credentials to `~/.config/alting/config.toml` (so subsequent runs only need `alting` or `alting tui`).
 
 ### macOS (`Alting.app` + CLI / TUI)
 
@@ -74,6 +74,24 @@ ALTING_DB=./alting.db \
 ALTING_UPLOAD_DIR=./uploads \
   ./target/release/alting-server
 ```
+
+A new server has no owner until you bootstrap one.
+
+```bash
+alting bootstrap --url http://127.0.0.1:8080 --username dev
+```
+
+The command prompts for the password with no echo and asks you to confirm it. The password is not written to shell history.
+
+For a script, pass one line on stdin:
+
+```bash
+printf '%s\n' "$ALTING_PASSWORD" | alting bootstrap --url http://127.0.0.1:8080 --username dev --password-stdin
+```
+
+`--password` still works. It is saved in shell history.
+
+`alting login` prompts once. `alting register` confirms. The TUI sign-in screen has a Create owner tab. On an unclaimed server, a failed sign-in says `this server has no owner yet; create one`.
 
 Expose privately to your devices over Tailscale HTTPS with:
 

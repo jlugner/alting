@@ -4,10 +4,10 @@ mod ui;
 use crate::config::{save_config, CliConfig};
 use alting_core::AltingClient;
 use alting_protocol::{
-    AgentConfigView, ChannelId, ChannelKind, ChannelView, CreateChannelRequest, EventEnvelope,
-    ListMessagesQuery, LoginRequest, MessageBlock, MessageId, MessageView, PrincipalId,
-    PrincipalView, PromptStyle, RegisterRequest, ResolvePromptRequest, SearchHit, SearchQuery,
-    SendMessageRequest, ServerFrame, UpdateMessageRequest,
+    AgentConfigView, BootstrapOwnerRequest, ChannelId, ChannelKind, ChannelView,
+    CreateChannelRequest, EventEnvelope, ListMessagesQuery, LoginRequest, MessageBlock, MessageId,
+    MessageView, PrincipalId, PrincipalView, PromptStyle, RegisterRequest, ResolvePromptRequest,
+    SearchHit, SearchQuery, SendMessageRequest, ServerFrame, UpdateMessageRequest,
 };
 use clap::Args;
 use crossterm::{
@@ -61,6 +61,10 @@ enum BackendMsg {
         me: PrincipalView,
     },
     LoginFailed(String),
+    BootstrapProbe {
+        url: String,
+        bootstrapped: Option<bool>,
+    },
     BootstrapLoaded {
         me: PrincipalView,
         channels: Vec<ChannelView>,
@@ -181,6 +185,7 @@ pub async fn run_tui(
         };
         state.modal = Some(Modal::Login(modal));
     }
+    probe_login_modal(&state, &tx);
 
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -213,13 +218,17 @@ pub async fn run_tui(
             maybe_ev = events.next() => {
                 match maybe_ev {
                     Some(Ok(Event::Key(key))) => {
+                        let before = login_form_url(&state);
                         handle_key_event(key, &mut state, &client, &tx, &cfg_path, &mut cfg);
+                        note_login_url_change(&mut state, before.as_deref(), &tx);
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
                         handle_mouse_event(mouse, &mut state, &client, &tx);
                     }
                     Some(Ok(Event::Paste(text))) => {
+                        let before = login_form_url(&state);
                         handle_paste_event(&text, &mut state);
+                        note_login_url_change(&mut state, before.as_deref(), &tx);
                     }
                     Some(Ok(Event::Resize(w, h))) => {
                         state.update_terminal_size(w, h);
@@ -260,6 +269,7 @@ fn handle_backend_msg(
             let mut modal = LoginModal::new(state.server_url.clone(), cfg.username.clone());
             modal.error = reason;
             state.modal = Some(Modal::Login(modal));
+            probe_login_modal(state, tx);
         }
         BackendMsg::LoggedIn {
             client: new_client,
@@ -283,6 +293,9 @@ fn handle_backend_msg(
                 form.submitting = false;
                 form.error = Some(err);
             }
+        }
+        BackendMsg::BootstrapProbe { url, bootstrapped } => {
+            apply_bootstrap_probe(state, &url, bootstrapped);
         }
         BackendMsg::BootstrapLoaded {
             me,
@@ -969,10 +982,10 @@ fn handle_modal_key(
             }
             if !form.submitting {
                 match key.code {
-                    KeyCode::Left => form.set_mode(AuthMode::SignIn),
-                    KeyCode::Right => form.set_mode(AuthMode::Register),
+                    KeyCode::Left => form.cycle_mode(false),
+                    KeyCode::Right => form.cycle_mode(true),
                     KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        form.toggle_mode();
+                        form.cycle_mode(true);
                     }
                     KeyCode::Tab | KeyCode::Down => {
                         if form.active_field == LoginField::Url {
@@ -1009,6 +1022,28 @@ fn handle_modal_key(
                                     spawn_login(
                                         form.url.trim().to_string(),
                                         form.username.trim().to_string(),
+                                        form.password.clone(),
+                                        cfg_path.clone(),
+                                        cfg.clone(),
+                                        tx.clone(),
+                                    );
+                                }
+                            }
+                            AuthMode::CreateOwner => {
+                                if let Some(reason) = form.create_owner_local_error() {
+                                    form.error = Some(reason);
+                                } else {
+                                    form.submitting = true;
+                                    form.error = None;
+                                    let display_name = form.display_name.trim().to_string();
+                                    spawn_bootstrap_owner(
+                                        form.url.trim().to_string(),
+                                        form.username.trim().to_string(),
+                                        if display_name.is_empty() {
+                                            None
+                                        } else {
+                                            Some(display_name)
+                                        },
                                         form.password.clone(),
                                         cfg_path.clone(),
                                         cfg.clone(),
@@ -1989,6 +2024,62 @@ fn format_client_error(err: &alting_core::ClientError) -> String {
     }
 }
 
+fn login_form_url(state: &AppState) -> Option<String> {
+    match &state.modal {
+        Some(Modal::Login(form)) => Some(form.url.clone()),
+        _ => None,
+    }
+}
+
+fn probe_login_modal(state: &AppState, tx: &mpsc::UnboundedSender<BackendMsg>) {
+    if let Some(Modal::Login(form)) = &state.modal {
+        let url = form.url.trim().to_string();
+        if !url.is_empty() {
+            spawn_bootstrap_probe(url, tx.clone());
+        }
+    }
+}
+
+fn note_login_url_change(
+    state: &mut AppState,
+    before: Option<&str>,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+) {
+    let Some(Modal::Login(form)) = state.modal.as_mut() else {
+        return;
+    };
+    if before == Some(form.url.as_str()) {
+        return;
+    }
+    form.bootstrapped = None;
+    let url = form.url.trim().to_string();
+    if !url.is_empty() {
+        spawn_bootstrap_probe(url, tx.clone());
+    }
+}
+
+fn apply_bootstrap_probe(state: &mut AppState, url: &str, bootstrapped: Option<bool>) {
+    if let Some(Modal::Login(form)) = state.modal.as_mut() {
+        if form.url.trim() == url {
+            form.bootstrapped = bootstrapped;
+        }
+    }
+}
+
+fn spawn_bootstrap_probe(url: String, tx: mpsc::UnboundedSender<BackendMsg>) {
+    tokio::spawn(async move {
+        let bootstrapped = match AltingClient::new(&url, None) {
+            Ok(client) => client
+                .bootstrap_status()
+                .await
+                .ok()
+                .map(|status| status.bootstrapped),
+            Err(_) => None,
+        };
+        let _ = tx.send(BackendMsg::BootstrapProbe { url, bootstrapped });
+    });
+}
+
 fn spawn_login(
     url: String,
     username: String,
@@ -2010,6 +2101,59 @@ fn spawn_login(
                 username,
                 password,
                 token_name: Some("alting-tui".to_string()),
+            })
+            .await
+        {
+            Ok(res) => {
+                cfg.url = Some(url.clone());
+                cfg.username = Some(res.principal.handle.clone());
+                cfg.token = Some(res.token.clone());
+                let _ = save_config(&cfg_path, &cfg);
+                let authed = client.with_token(res.token);
+                let _ = tx.send(BackendMsg::LoggedIn {
+                    client: authed,
+                    server_url: url,
+                    me: res.principal,
+                });
+            }
+            Err(err) => {
+                let api_message = format_client_error(&err);
+                let bootstrapped = match client.bootstrap_status().await {
+                    Ok(status) => Some(status.bootstrapped),
+                    Err(_) => None,
+                };
+                let message = state::sign_in_failure_message(&api_message, bootstrapped);
+                let _ = tx.send(BackendMsg::LoginFailed(message));
+                let _ = tx.send(BackendMsg::BootstrapProbe { url, bootstrapped });
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_bootstrap_owner(
+    url: String,
+    username: String,
+    display_name: Option<String>,
+    password: String,
+    cfg_path: PathBuf,
+    mut cfg: CliConfig,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        let client = match AltingClient::new(&url, None) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = tx.send(BackendMsg::LoginFailed(format_client_error(&err)));
+                return;
+            }
+        };
+        match client
+            .bootstrap_owner(&BootstrapOwnerRequest {
+                username,
+                password,
+                display_name,
+                email: None,
             })
             .await
         {
@@ -2270,5 +2414,124 @@ mod tests {
         assert!(text.contains("INVITE_XYZ"));
         assert!(text.contains("connection timed out"));
         assert!(text.contains("Enter join"));
+    }
+
+    #[test]
+    fn login_modal_cycles_to_create_owner_and_lists_its_fields() {
+        let mut state = sample_state();
+        state.modal = Some(Modal::Login(LoginModal::new(
+            "http://127.0.0.1:8080".into(),
+            None,
+        )));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = AltingClient::new("http://127.0.0.1:8080", None).unwrap();
+        let cfg_path = PathBuf::from("/tmp/alting-cycle-test.toml");
+        let mut cfg = CliConfig::default();
+        let mut press = |state: &mut AppState, code: KeyCode, modifiers: KeyModifiers| {
+            handle_key_event(
+                KeyEvent::new(code, modifiers),
+                state,
+                &client,
+                &tx,
+                &cfg_path,
+                &mut cfg,
+            );
+        };
+
+        press(&mut state, KeyCode::Right, KeyModifiers::NONE);
+        let form = match &state.modal {
+            Some(Modal::Login(form)) => form,
+            other => panic!("login modal missing: {other:?}"),
+        };
+        assert_eq!(form.mode, AuthMode::CreateOwner);
+        assert_eq!(
+            form.fields(),
+            &[
+                LoginField::Url,
+                LoginField::Username,
+                LoginField::DisplayName,
+                LoginField::Password,
+                LoginField::ConfirmPassword,
+            ]
+        );
+
+        press(&mut state, KeyCode::Right, KeyModifiers::NONE);
+        press(&mut state, KeyCode::Right, KeyModifiers::NONE);
+        let form = match &state.modal {
+            Some(Modal::Login(form)) => form,
+            _ => panic!("login modal missing"),
+        };
+        assert_eq!(form.mode, AuthMode::SignIn);
+
+        press(&mut state, KeyCode::Left, KeyModifiers::NONE);
+        let form = match &state.modal {
+            Some(Modal::Login(form)) => form,
+            _ => panic!("login modal missing"),
+        };
+        assert_eq!(form.mode, AuthMode::Register);
+
+        press(
+            &mut state,
+            KeyCode::Char('t'),
+            KeyModifiers::CONTROL,
+        );
+        let form = match &state.modal {
+            Some(Modal::Login(form)) => form,
+            _ => panic!("login modal missing"),
+        };
+        assert_eq!(form.mode, AuthMode::SignIn);
+    }
+
+    #[test]
+    fn stale_bootstrap_probe_does_not_change_the_current_server() {
+        let mut state = sample_state();
+        let mut form = LoginModal::new("http://127.0.0.1:8080".into(), None);
+        form.bootstrapped = Some(true);
+        state.modal = Some(Modal::Login(form));
+        apply_bootstrap_probe(&mut state, "http://other.example", Some(false));
+        let form = match &state.modal {
+            Some(Modal::Login(form)) => form,
+            _ => panic!("login modal missing"),
+        };
+        assert_eq!(form.bootstrapped, Some(true));
+        apply_bootstrap_probe(&mut state, "http://127.0.0.1:8080", Some(false));
+        let form = match &state.modal {
+            Some(Modal::Login(form)) => form,
+            _ => panic!("login modal missing"),
+        };
+        assert_eq!(form.bootstrapped, Some(false));
+    }
+
+    #[test]
+    fn tui_renders_create_owner_modal_without_the_raw_password() {
+        let mut state = sample_state();
+        let mut form = LoginModal::new("http://127.0.0.1:8080".into(), Some("dev".into()));
+        form.set_mode(AuthMode::CreateOwner);
+        form.display_name = "Dev".into();
+        form.password = "s3cret-value".into();
+        form.confirm_password = "s3cret-value".into();
+        state.modal = Some(Modal::Login(form));
+
+        let mut term = Terminal::new(TestBackend::new(110, 34)).unwrap();
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let text = buffer_text(&term);
+        assert!(text.contains("Create owner"), "{text}");
+        assert!(text.contains("Confirm password"), "{text}");
+        assert!(!text.contains("s3cret-value"), "{text}");
+    }
+
+    #[test]
+    fn tui_renders_unclaimed_hint_when_the_probe_says_so() {
+        let mut state = sample_state();
+        let mut form = LoginModal::new("http://127.0.0.1:8080".into(), None);
+        form.bootstrapped = Some(false);
+        state.modal = Some(Modal::Login(form));
+        let mut term = Terminal::new(TestBackend::new(110, 34)).unwrap();
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let text = buffer_text(&term);
+        assert!(
+            text.contains("this server has no owner yet; create one"),
+            "{text}"
+        );
     }
 }

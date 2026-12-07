@@ -21,6 +21,56 @@ async fn spawn_test_server() -> (String, TempDir) {
     (format!("http://{addr}"), dir)
 }
 
+fn assert_bootstrap_body(body: &str, bootstrapped: bool) {
+    let value: serde_json::Value = serde_json::from_str(body).expect(body);
+    let object = value.as_object().expect(body);
+    assert_eq!(object.len(), 1, "{body}");
+    assert_eq!(
+        object.get("bootstrapped").and_then(|v| v.as_bool()),
+        Some(bootstrapped),
+        "{body}"
+    );
+    let lower = body.to_ascii_lowercase();
+    for forbidden in ["username", "email", "count", "token"] {
+        assert!(!lower.contains(forbidden), "{forbidden} leaked in {body}");
+    }
+}
+
+async fn get_bootstrap_body(base_url: &str) -> String {
+    let response = reqwest::Client::builder()
+        .build()
+        .unwrap()
+        .get(format!("{base_url}/api/v1/auth/bootstrap"))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    response.text().await.unwrap()
+}
+
+#[tokio::test]
+async fn bootstrap_status_is_only_the_claim_bit() {
+    let (base_url, _dir) = spawn_test_server().await;
+    let anon = AltingClient::new(&base_url, None).unwrap();
+
+    let before = get_bootstrap_body(&base_url).await;
+    assert_bootstrap_body(&before, false);
+    assert!(!anon.bootstrap_status().await.unwrap().bootstrapped);
+
+    anon.bootstrap_owner(&BootstrapOwnerRequest {
+        username: "owner".to_string(),
+        password: "correct-horse-battery".to_string(),
+        display_name: Some("Owner".to_string()),
+        email: Some("owner@example.com".to_string()),
+    })
+    .await
+    .unwrap();
+
+    let after = get_bootstrap_body(&base_url).await;
+    assert_bootstrap_body(&after, true);
+    assert!(anon.bootstrap_status().await.unwrap().bootstrapped);
+}
+
 #[tokio::test]
 async fn vertical_slice_end_to_end() {
     let (base_url, _dir) = spawn_test_server().await;
