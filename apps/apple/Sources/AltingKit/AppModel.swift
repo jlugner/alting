@@ -130,6 +130,26 @@ public final class AppModel {
         try await addOrUpdateWorkspace(serverUrl: normalizedUrl, auth: auth, engine: engine)
     }
 
+    /// `nil` when `/health` cannot be read or has no `bootstrapped` field.
+    public func serverIsBootstrapped(url: String) async -> Bool? {
+        let normalized = normalizeServerURL(url)
+        guard let healthURL = URL(string: normalized + "/health") else { return nil }
+        var request = URLRequest(url: healthURL)
+        request.timeoutInterval = 4
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                return nil
+            }
+            struct HealthBody: Decodable {
+                let bootstrapped: Bool?
+            }
+            return try JSONDecoder().decode(HealthBody.self, from: data).bootstrapped
+        } catch {
+            return nil
+        }
+    }
+
     public func selectWorkspace(_ id: String) {
         guard workspaces.contains(where: { $0.id == id }) else { return }
         selectedWorkspaceId = id

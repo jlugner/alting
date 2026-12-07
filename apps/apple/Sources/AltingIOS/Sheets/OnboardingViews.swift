@@ -302,7 +302,15 @@ struct ServerConnectForm: View {
                 }
                 onConnected()
             } catch {
-                errorMessage = AltingFormatters.errorMessage(error)
+                if mode == .signIn,
+                   let bootstrapped = await appModel.serverIsBootstrapped(url: cleanUrl),
+                   !bootstrapped
+                {
+                    mode = .bootstrap
+                    errorMessage = "this server has no owner yet; create one"
+                } else {
+                    errorMessage = AltingFormatters.errorMessage(error)
+                }
             }
             isSubmitting = false
         }

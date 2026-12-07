@@ -5,8 +5,9 @@ use crate::config::{save_config, CliConfig};
 use alting_core::AltingClient;
 use alting_protocol::{
     AgentConfigView, ChannelId, ChannelKind, ChannelView, CreateChannelRequest, EventEnvelope,
-    ListMessagesQuery, LoginRequest, MessageBlock, MessageId, MessageView, PrincipalId,
-    PrincipalView, PromptStyle, RegisterRequest, ResolvePromptRequest, SearchHit, SearchQuery,
+    BootstrapOwnerRequest, ListMessagesQuery, LoginRequest, MessageBlock, MessageId, MessageView,
+    PrincipalId, PrincipalView, PromptStyle, RegisterRequest, ResolvePromptRequest, SearchHit,
+    SearchQuery,
     SendMessageRequest, ServerFrame, UpdateMessageRequest,
 };
 use clap::Args;
@@ -24,7 +25,8 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use state::{
     channel_display_name, AppState, AuthMode, ConnectionState, CreateChannelField,
     CreateChannelModal, FocusPane, InspectorKind, LoginField, LoginModal, Modal,
-    PromptResolveModal, QuickItem, QuickSwitcherModal, SidebarEntry, QUICK_EMOJIS,
+    PromptResolveModal, QuickItem, QuickSwitcherModal, ServerClaim, SidebarEntry, NO_OWNER_ERROR,
+    QUICK_EMOJIS,
 };
 use std::collections::HashSet;
 use std::io;
@@ -61,6 +63,11 @@ enum BackendMsg {
         me: PrincipalView,
     },
     LoginFailed(String),
+    /// `bootstrapped` is `None` when `/health` could not be read.
+    ServerClaimChecked {
+        url: String,
+        bootstrapped: Option<bool>,
+    },
     BootstrapLoaded {
         me: PrincipalView,
         channels: Vec<ChannelView>,
@@ -180,6 +187,9 @@ pub async fn run_tui(
             LoginModal::new(server_url.clone(), cfg.username.clone())
         };
         state.modal = Some(Modal::Login(modal));
+        if let Some(Modal::Login(form)) = &state.modal {
+            spawn_claim_probe(form.url.clone(), tx.clone());
+        }
     }
 
     let mut events = EventStream::new();
@@ -259,7 +269,9 @@ fn handle_backend_msg(
             state.connection = ConnectionState::Disconnected;
             let mut modal = LoginModal::new(state.server_url.clone(), cfg.username.clone());
             modal.error = reason;
+            let probe_url = modal.url.clone();
             state.modal = Some(Modal::Login(modal));
+            spawn_claim_probe(probe_url, tx.clone());
         }
         BackendMsg::LoggedIn {
             client: new_client,
@@ -281,7 +293,23 @@ fn handle_backend_msg(
         BackendMsg::LoginFailed(err) => {
             if let Some(Modal::Login(ref mut form)) = state.modal {
                 form.submitting = false;
+                if err == NO_OWNER_ERROR {
+                    form.server_claim = ServerClaim::Unclaimed;
+                    if form.mode == AuthMode::SignIn {
+                        form.mode = AuthMode::CreateOwner;
+                        if !form.fields().contains(&form.active_field) {
+                            form.active_field = LoginField::PasswordConfirm;
+                        }
+                    }
+                }
                 form.error = Some(err);
+            }
+        }
+        BackendMsg::ServerClaimChecked { url, bootstrapped } => {
+            if let Some(Modal::Login(ref mut form)) = state.modal {
+                if form.url.trim() == url.trim() {
+                    form.apply_claim(bootstrapped);
+                }
             }
         }
         BackendMsg::BootstrapLoaded {
@@ -969,17 +997,20 @@ fn handle_modal_key(
             }
             if !form.submitting {
                 match key.code {
-                    KeyCode::Left => form.set_mode(AuthMode::SignIn),
-                    KeyCode::Right => form.set_mode(AuthMode::Register),
+                    KeyCode::Left => form.cycle_mode(false),
+                    KeyCode::Right => form.cycle_mode(true),
                     KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        form.toggle_mode();
+                        form.cycle_mode(true);
                     }
                     KeyCode::Tab | KeyCode::Down => {
                         if form.active_field == LoginField::Url {
+                            let probe_url = form.url.clone();
                             if form.apply_invite_link_if_present() {
+                                spawn_claim_probe(form.url.clone(), tx.clone());
                                 state.modal = Some(Modal::Login(form));
                                 return;
                             }
+                            spawn_claim_probe(probe_url, tx.clone());
                         }
                         form.next_field();
                     }
@@ -1009,6 +1040,34 @@ fn handle_modal_key(
                                     spawn_login(
                                         form.url.trim().to_string(),
                                         form.username.trim().to_string(),
+                                        form.password.clone(),
+                                        cfg_path.clone(),
+                                        cfg.clone(),
+                                        tx.clone(),
+                                    );
+                                }
+                            }
+                            AuthMode::CreateOwner => {
+                                if form.url.trim().is_empty()
+                                    || form.username.trim().is_empty()
+                                    || form.password.is_empty()
+                                {
+                                    form.error =
+                                        Some("Enter server URL, username, and password.".to_string());
+                                } else if form.password != form.password_confirm {
+                                    form.error = Some("passwords do not match".to_string());
+                                } else {
+                                    form.submitting = true;
+                                    form.error = None;
+                                    let display_name = form.display_name.trim().to_string();
+                                    spawn_create_owner(
+                                        form.url.trim().to_string(),
+                                        form.username.trim().to_string(),
+                                        if display_name.is_empty() {
+                                            None
+                                        } else {
+                                            Some(display_name)
+                                        },
                                         form.password.clone(),
                                         cfg_path.clone(),
                                         cfg.clone(),
@@ -2026,6 +2085,78 @@ fn spawn_login(
                 });
             }
             Err(err) => {
+                let unclaimed = match client.health().await {
+                    Ok(body) => body.get("bootstrapped").and_then(|v| v.as_bool()) == Some(false),
+                    Err(_) => false,
+                };
+                let message = if unclaimed {
+                    NO_OWNER_ERROR.to_string()
+                } else {
+                    format_client_error(&err)
+                };
+                let _ = tx.send(BackendMsg::LoginFailed(message));
+            }
+        }
+    });
+}
+
+fn spawn_claim_probe(url: String, tx: mpsc::UnboundedSender<BackendMsg>) {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let bootstrapped = match AltingClient::new(&url, None) {
+            Ok(client) => match client.health().await {
+                Ok(body) => body.get("bootstrapped").and_then(|value| value.as_bool()),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
+        let _ = tx.send(BackendMsg::ServerClaimChecked { url, bootstrapped });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_create_owner(
+    url: String,
+    username: String,
+    display_name: Option<String>,
+    password: String,
+    cfg_path: PathBuf,
+    mut cfg: CliConfig,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        let client = match AltingClient::new(&url, None) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = tx.send(BackendMsg::LoginFailed(format_client_error(&err)));
+                return;
+            }
+        };
+        match client
+            .bootstrap_owner(&BootstrapOwnerRequest {
+                username,
+                password,
+                display_name,
+                email: None,
+            })
+            .await
+        {
+            Ok(res) => {
+                cfg.url = Some(url.clone());
+                cfg.username = Some(res.principal.handle.clone());
+                cfg.token = Some(res.token.clone());
+                let _ = save_config(&cfg_path, &cfg);
+                let authed = client.with_token(res.token);
+                let _ = tx.send(BackendMsg::LoggedIn {
+                    client: authed,
+                    server_url: url,
+                    me: res.principal,
+                });
+            }
+            Err(err) => {
                 let _ = tx.send(BackendMsg::LoginFailed(format_client_error(&err)));
             }
         }
@@ -2270,5 +2401,38 @@ mod tests {
         assert!(text.contains("INVITE_XYZ"));
         assert!(text.contains("connection timed out"));
         assert!(text.contains("Enter join"));
+        assert!(!text.contains("Create owner"));
+    }
+
+    #[test]
+    fn tui_renders_create_owner_when_server_is_unclaimed() {
+        let mut state = sample_state();
+        let mut form = LoginModal::new("https://alting.example.com".to_string(), Some("ada".into()));
+        form.apply_claim(Some(false));
+        assert_eq!(form.mode, AuthMode::CreateOwner);
+        assert_eq!(form.server_claim, ServerClaim::Unclaimed);
+        assert!(form.fields().contains(&LoginField::PasswordConfirm));
+        form.password = "secret".into();
+        form.password_confirm = "secret".into();
+        form.error = Some(NO_OWNER_ERROR.to_string());
+        state.modal = Some(Modal::Login(form));
+
+        let mut term = Terminal::new(TestBackend::new(100, 36)).unwrap();
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let text = buffer_text(&term);
+        assert!(text.contains("Create owner"));
+        assert!(text.contains("Confirm"));
+        assert!(text.contains(NO_OWNER_ERROR));
+        assert!(text.contains("•"));
+        assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn unclaimed_claim_does_not_override_invite_register() {
+        let mut form = LoginModal::for_invite("https://alting.example.com".into(), "INV".into());
+        form.apply_claim(Some(false));
+        assert_eq!(form.mode, AuthMode::Register);
+        form.apply_claim(None);
+        assert_eq!(form.server_claim, ServerClaim::Unclaimed);
     }
 }

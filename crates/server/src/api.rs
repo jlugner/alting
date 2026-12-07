@@ -1,7 +1,7 @@
 use crate::auth::{hash_password, issue_token, verify_password, AuthPrincipal};
 use crate::db::{
     agent_config_view_from_row, append_event, can_access_channel, channel_view_from_row,
-    load_principal_view, now_millis,
+    load_principal_view, now_millis, workspace_bootstrapped,
 };
 use crate::error::AppError;
 use crate::service;
@@ -58,12 +58,13 @@ async fn resolve_channel_id(
 }
 
 pub async fn health(State(state): State<AppState>) -> Result<Json<serde_json::Value>, AppError> {
-    sqlx::query("SELECT 1").execute(&state.pool).await?;
+    let bootstrapped = workspace_bootstrapped(&state.pool).await?;
     Ok(Json(json!({
         "status": "ok",
         "service": "alting-server",
         "storage_backend": state.storage.backend_kind().as_str(),
         "max_upload_bytes": state.max_upload_bytes,
+        "bootstrapped": bootstrapped,
     })))
 }
 
@@ -153,11 +154,7 @@ pub async fn bootstrap_owner(
 
     let mut tx = state.pool.begin().await?;
 
-    let count_row = sqlx::query("SELECT COUNT(*) AS cnt FROM human_accounts")
-        .fetch_one(&mut *tx)
-        .await?;
-    let human_count: i64 = count_row.try_get("cnt")?;
-    if human_count > 0 {
+    if workspace_bootstrapped(&mut *tx).await? {
         return Err(AppError::Conflict(
             "workspace already bootstrapped; register with an invite code".to_string(),
         ));

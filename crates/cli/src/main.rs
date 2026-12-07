@@ -3,6 +3,7 @@ mod bridge;
 mod config;
 mod invite_link;
 mod mcp_stdio;
+mod password;
 mod tui;
 mod ui_cmd;
 
@@ -15,15 +16,16 @@ use alting_protocol::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use config::{default_config_path, load_config, save_config, CliConfig};
+use password::{password_input, resolve_password};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(name = "alting", about = "Alting CLI for humans and agents")]
 struct Cli {
-    #[arg(long, env = "ALTING_URL")]
+    #[arg(long, global = true, env = "ALTING_URL")]
     url: Option<String>,
 
-    #[arg(long, env = "ALTING_TOKEN")]
+    #[arg(long, global = true, env = "ALTING_TOKEN")]
     token: Option<String>,
 
     #[arg(long, env = "ALTING_CONFIG")]
@@ -43,8 +45,12 @@ enum Command {
     Bootstrap {
         #[arg(long)]
         username: String,
+        /// Password (this value lands in shell history; omit it to be prompted)
+        #[arg(long, conflicts_with = "password_stdin")]
+        password: Option<String>,
+        /// Read the password from the first line of stdin
         #[arg(long)]
-        password: String,
+        password_stdin: bool,
         #[arg(long)]
         display_name: Option<String>,
         #[arg(long)]
@@ -61,8 +67,12 @@ enum Command {
         invite: String,
         #[arg(long)]
         username: String,
+        /// Password (this value lands in shell history; omit it to be prompted)
+        #[arg(long, conflicts_with = "password_stdin")]
+        password: Option<String>,
+        /// Read the password from the first line of stdin
         #[arg(long)]
-        password: String,
+        password_stdin: bool,
         #[arg(long)]
         display_name: Option<String>,
         #[arg(long)]
@@ -72,8 +82,12 @@ enum Command {
     Login {
         #[arg(long)]
         username: String,
+        /// Password (this value lands in shell history; omit it to be prompted)
+        #[arg(long, conflicts_with = "password_stdin")]
+        password: Option<String>,
+        /// Read the password from the first line of stdin
         #[arg(long)]
-        password: String,
+        password_stdin: bool,
     },
     /// Show the currently authenticated principal
     Me,
@@ -276,9 +290,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Bootstrap {
             username,
             password,
+            password_stdin,
             display_name,
             email,
         } => {
+            let password = resolve_password(password_input(password, password_stdin), true)?;
             let res = client
                 .bootstrap_owner(&BootstrapOwnerRequest {
                     username: username.clone(),
@@ -316,9 +332,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             invite,
             username,
             password,
+            password_stdin,
             display_name,
             email,
         } => {
+            let password = resolve_password(password_input(password, password_stdin), true)?;
             let res = client
                 .register(&RegisterRequest {
                     invite_code: invite,
@@ -336,7 +354,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cfg_path.display()
             );
         }
-        Command::Login { username, password } => {
+        Command::Login {
+            username,
+            password,
+            password_stdin,
+        } => {
+            let password = resolve_password(password_input(password, password_stdin), false)?;
             let res = client
                 .login(&LoginRequest {
                     username,
@@ -715,4 +738,77 @@ fn save_auth(
     cfg.username = Some(username.to_string());
     cfg.token = Some(token.to_string());
     save_config(cfg_path, cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use ui_cmd::{UiActCommand, UiCommand};
+
+    fn parse(args: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(args.split_whitespace())
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn url_and_token_work_before_and_after_the_subcommand() {
+        let before = parse("alting --url http://a:1 --token tok-a me").unwrap();
+        assert_eq!(before.url.as_deref(), Some("http://a:1"));
+        assert_eq!(before.token.as_deref(), Some("tok-a"));
+
+        let after =
+            parse("alting bootstrap --username owner --url http://b:2 --token tok-b").unwrap();
+        assert_eq!(after.url.as_deref(), Some("http://b:2"));
+        assert_eq!(after.token.as_deref(), Some("tok-b"));
+        assert!(matches!(
+            after.command,
+            Some(Command::Bootstrap {
+                password: None,
+                password_stdin: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn ui_act_bootstrap_keeps_its_own_url() {
+        let cli = parse("alting ui act bootstrap --url http://app:3 --username dev").unwrap();
+        match cli.command {
+            Some(Command::Ui(ui_cmd::UiArgs {
+                command:
+                    UiCommand::Act {
+                        action: UiActCommand::Bootstrap { url, .. },
+                    },
+                ..
+            })) => assert_eq!(url, "http://app:3"),
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn password_help_warns_that_the_flag_lands_in_shell_history() {
+        let mut help = Vec::new();
+        Cli::command()
+            .find_subcommand_mut("bootstrap")
+            .unwrap()
+            .write_help(&mut help)
+            .unwrap();
+        let text = String::from_utf8(help).unwrap();
+        assert!(text.contains("shell history"));
+        assert!(text.contains("password-stdin"));
+    }
+
+    #[test]
+    fn password_flag_conflicts_with_password_stdin() {
+        let both = parse("alting login --username u --password p --password-stdin");
+        assert_eq!(
+            both.unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+    }
 }

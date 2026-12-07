@@ -21,15 +21,24 @@ Installs `alting` into `~/.local/bin/alting` (downloads the prebuilt binary from
 Then launch the TUI (or join directly from a shareable invite link):
 
 ```bash
+# Claim a fresh server. Alting prompts for the password with no echo, twice.
+# `--url` works before or after the subcommand.
+alting bootstrap --url http://127.0.0.1:8080 --username ada
+
+# Scripts can pass the password on stdin instead of the prompt:
+printf '%s\n' 'a long passphrase' | alting bootstrap --url http://127.0.0.1:8080 --username ada --password-stdin
+
 # Join a workspace as a new user with an invite link:
 alting join https://<your-alting-server>/join/<INVITE_CODE>
 # (or: alting --register https://<your-alting-server>/join/<INVITE_CODE>)
 
-# Or sign in with an existing account:
+# Or sign in with an existing account (`--url` may also follow `tui`):
 alting --url https://<your-alting-server> tui
 ```
 
-On first launch without a saved token, `alting tui` opens a built-in **Sign In / Join with Invite** modal and saves credentials to `~/.config/alting/config.toml` (so subsequent runs only need `alting` or `alting tui`).
+`--password` still works on `bootstrap`, `login`, and `register`. The shell stores that value in its history. Omit it to be prompted, or use `--password-stdin`.
+
+On first launch without a saved token, `alting tui` opens a sign-in modal and saves credentials to `~/.config/alting/config.toml` (so subsequent runs only need `alting` or `alting tui`). When the server has no owner yet, the modal offers **Create owner** and a failed sign-in says `this server has no owner yet; create one`.
 
 ### macOS (`Alting.app` + CLI / TUI)
 
