@@ -3385,10 +3385,9 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
 
         open_thread_composer(&mut state);
-        state.thread_composer.set_text(format!(
-            "wrapstart {} WRAP_END",
-            "x".repeat(80)
-        ));
+        state
+            .thread_composer
+            .set_text(format!("wrapstart {} WRAP_END", "x".repeat(80)));
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let wrapped = buffer_text(&term);
         assert!(
@@ -3414,7 +3413,9 @@ mod tests {
         );
 
         state.focus = FocusPane::Composer;
-        state.composer.set_text(format!("mainstart {} MAIN_END", "y".repeat(80)));
+        state
+            .composer
+            .set_text(format!("mainstart {} MAIN_END", "y".repeat(80)));
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let main_wrapped = buffer_text(&term);
         assert!(

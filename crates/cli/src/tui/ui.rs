@@ -1,8 +1,8 @@
 use crate::tui::state::{
-    channel_display_name, format_bytes, format_timestamp_hm, AddBotField, AddBotForm, AddBotModal,
-    AddBotMode, AppState, AuthMode, ComposerState, ConnectionState, CreateChannelField, FocusPane,
-    InspectorKind, InviteModal, LoginField, Modal, QuickItem, SidebarEntry, INSPECTOR_OVERLAY_COLS,
-    SECRET_COPY_NOTE,
+    channel_display_name, char_to_byte_idx, format_bytes, format_timestamp_hm, AddBotField,
+    AddBotForm, AddBotModal, AddBotMode, AppState, AuthMode, ComposerState, ConnectionState,
+    CreateChannelField, FocusPane, InspectorKind, InviteModal, LoginField, Modal, QuickItem,
+    SidebarEntry, INSPECTOR_OVERLAY_COLS, SECRET_COPY_NOTE,
 };
 use alting_protocol::{
     ChannelKind, ChecklistStatus, MessageBlock, MessageView, PrincipalKind, TraceStatus,
@@ -295,8 +295,13 @@ fn draw_sidebar(frame: &mut Frame, state: &AppState, area: Rect) {
 fn draw_center(frame: &mut Frame, state: &mut AppState, area: Rect) {
     let has_activity = state.active_channel_activity().is_some();
     let has_delete_confirm = state.pending_delete_id.is_some();
-    let composer_lines = state.composer.text.lines().count().clamp(1, 5) as u16;
-    let composer_height = composer_lines + 2;
+    let composer_height = composer_layout(
+        &state.composer.text,
+        state.composer.cursor,
+        area.width.saturating_sub(2) as usize,
+        composer_max_lines(area.height),
+    )
+    .height;
 
     let mut constraints = vec![
         Constraint::Length(1), // Header
@@ -549,13 +554,19 @@ fn draw_inspector(frame: &mut Frame, state: &AppState, area: Rect) {
         return;
     };
 
-    let composer_lines = state.thread_composer.text.lines().count().clamp(1, 4) as u16;
     let constraints = if kind == InspectorKind::Thread {
+        let thread_height = composer_layout(
+            &state.thread_composer.text,
+            state.thread_composer.cursor,
+            area.width.saturating_sub(2) as usize,
+            composer_max_lines(area.height),
+        )
+        .height;
         vec![
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(3),
-            Constraint::Length(composer_lines + 2),
+            Constraint::Length(thread_height),
         ]
     } else {
         vec![
@@ -1006,6 +1017,183 @@ fn render_block_lines(
     }
 }
 
+pub(crate) const COMPOSER_MAX_INNER_LINES: u16 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ComposerLayout {
+    pub content_lines: u16,
+    pub height: u16,
+    pub scroll: u16,
+    pub cursor_col: u16,
+    pub cursor_row: u16,
+}
+
+pub(crate) fn composer_max_lines(pane_height: u16) -> u16 {
+    (pane_height / 3).clamp(1, COMPOSER_MAX_INNER_LINES)
+}
+
+struct ComposerRow {
+    start: usize,
+    end: usize,
+}
+
+pub(crate) fn composer_layout(
+    text: &str,
+    cursor: usize,
+    inner_width: usize,
+    max_lines: u16,
+) -> ComposerLayout {
+    let rows = composer_rows(text, inner_width);
+    layout_from_rows(text, cursor, inner_width, max_lines, &rows)
+}
+
+fn layout_from_rows(
+    text: &str,
+    cursor: usize,
+    inner_width: usize,
+    max_lines: u16,
+    rows: &[ComposerRow],
+) -> ComposerLayout {
+    let byte = char_to_byte_idx(text, cursor);
+    let (cursor_line, cursor_col) = cursor_in_rows(text, rows, byte, inner_width);
+    let max_lines = usize::from(max_lines.max(1));
+    let visible = rows.len().clamp(1, max_lines);
+    let scroll = if cursor_line >= visible {
+        cursor_line + 1 - visible
+    } else {
+        0
+    };
+    ComposerLayout {
+        content_lines: u16::try_from(rows.len()).unwrap_or(u16::MAX),
+        height: u16::try_from(visible).unwrap_or(u16::MAX).saturating_add(2),
+        scroll: u16::try_from(scroll).unwrap_or(u16::MAX),
+        cursor_col: u16::try_from(cursor_col).unwrap_or(u16::MAX),
+        cursor_row: u16::try_from(cursor_line - scroll).unwrap_or(u16::MAX),
+    }
+}
+
+fn cursor_in_rows(text: &str, rows: &[ComposerRow], byte: usize, width: usize) -> (usize, usize) {
+    if rows.is_empty() {
+        return (0, 0);
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let last = i + 1 == rows.len();
+        let next_start = rows.get(i + 1).map(|next| next.start);
+        let owns = byte < row.end || (byte == row.end && (last || next_start != Some(row.end)));
+        if !owns {
+            continue;
+        }
+        let slice_end = byte.min(row.end).max(row.start);
+        let col = text[row.start..slice_end].width();
+        let col = if width == 0 { 0 } else { col.min(width - 1) };
+        return (i, col);
+    }
+    (rows.len() - 1, 0)
+}
+
+fn composer_rows(text: &str, width: usize) -> Vec<ComposerRow> {
+    let mut rows = Vec::new();
+    if text.is_empty() {
+        rows.push(ComposerRow { start: 0, end: 0 });
+        return rows;
+    }
+    let mut offset = 0;
+    while offset <= text.len() {
+        if offset == text.len() {
+            rows.push(ComposerRow {
+                start: offset,
+                end: offset,
+            });
+            break;
+        }
+        let rest = &text[offset..];
+        let hard_len = rest.find('\n').unwrap_or(rest.len());
+        let has_nl = rest.as_bytes().get(hard_len) == Some(&b'\n');
+        push_wrapped(&rest[..hard_len], offset, width, &mut rows);
+        offset += hard_len;
+        if !has_nl {
+            break;
+        }
+        offset += 1;
+    }
+    if rows.is_empty() {
+        rows.push(ComposerRow { start: 0, end: 0 });
+    }
+    rows
+}
+
+fn push_wrapped(hard: &str, base: usize, width: usize, rows: &mut Vec<ComposerRow>) {
+    if hard.is_empty() || width == 0 {
+        rows.push(ComposerRow {
+            start: base,
+            end: base + hard.len(),
+        });
+        return;
+    }
+    let mut row_start = 0usize;
+    let mut i = 0usize;
+    let mut col = 0usize;
+    let mut break_at: Option<usize> = None;
+    while i < hard.len() {
+        let ch = hard[i..].chars().next().unwrap();
+        let len = ch.len_utf8();
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cw > width && col == 0 {
+            rows.push(ComposerRow {
+                start: base + row_start,
+                end: base + i + len,
+            });
+            i += len;
+            row_start = i;
+            col = 0;
+            break_at = None;
+            continue;
+        }
+        if cw > 0 && col + cw > width && i > row_start {
+            if let Some(br) = break_at.filter(|&br| br > row_start && br <= i) {
+                rows.push(ComposerRow {
+                    start: base + row_start,
+                    end: base + br,
+                });
+                row_start = br;
+                col = 0;
+                break_at = None;
+                if br < i {
+                    i = br;
+                }
+                continue;
+            } else if ch == ' ' {
+                rows.push(ComposerRow {
+                    start: base + row_start,
+                    end: base + i,
+                });
+                i += len;
+                row_start = i;
+            } else {
+                rows.push(ComposerRow {
+                    start: base + row_start,
+                    end: base + i,
+                });
+                row_start = i;
+            }
+            col = 0;
+            break_at = None;
+            continue;
+        }
+        col += cw;
+        if ch == ' ' {
+            break_at = Some(i + len);
+        }
+        i += len;
+    }
+    if row_start < hard.len() {
+        rows.push(ComposerRow {
+            start: base + row_start,
+            end: base + hard.len(),
+        });
+    }
+}
+
 fn draw_composer(
     frame: &mut Frame,
     composer: &ComposerState,
@@ -1029,23 +1217,33 @@ fn draw_composer(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let text = if composer.text.is_empty() {
-        Paragraph::new(Span::styled(placeholder, Style::default().fg(FG_MUTED)))
+    let rows = composer_rows(&composer.text, inner.width as usize);
+    let laid = layout_from_rows(
+        &composer.text,
+        composer.cursor,
+        inner.width as usize,
+        inner.height,
+        &rows,
+    );
+    if composer.text.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(placeholder, Style::default().fg(FG_MUTED))),
+            inner,
+        );
     } else {
-        Paragraph::new(composer.text.as_str()).wrap(Wrap { trim: false })
-    };
-    frame.render_widget(text, inner);
+        let lines: Vec<Line> = rows
+            .iter()
+            .map(|row| Line::from(&composer.text[row.start..row.end]))
+            .collect();
+        frame.render_widget(Paragraph::new(lines).scroll((laid.scroll, 0)), inner);
+    }
 
     if is_focused && inner.width > 0 && inner.height > 0 {
-        let prefix = &composer.text[..composer.byte_index()];
-        let lines: Vec<&str> = prefix.split('\n').collect();
-        let row = (lines.len().saturating_sub(1) as u16).min(inner.height.saturating_sub(1));
-        let col = (lines.last().copied().unwrap_or("").width() as u16)
-            .min(inner.width.saturating_sub(1));
+        let row = laid.cursor_row.min(inner.height.saturating_sub(1));
+        let col = laid.cursor_col.min(inner.width.saturating_sub(1));
         frame.set_cursor_position((inner.x + col, inner.y + row));
     }
 }
-
 fn draw_mention_popup(
     frame: &mut Frame,
     candidates: &[alting_protocol::PrincipalView],
@@ -2152,4 +2350,117 @@ fn style_inline_markdown(text: &str) -> Vec<Span<'static>> {
     }
     flush_buf(&mut buf, &mut spans);
     spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{composer_layout, composer_max_lines};
+
+    #[test]
+    fn composer_layout_grows_then_scrolls_the_cursor_line_into_view() {
+        let short = composer_layout("hi", 2, 10, 8);
+        assert_eq!(
+            (
+                short.content_lines,
+                short.height,
+                short.scroll,
+                short.cursor_row,
+                short.cursor_col
+            ),
+            (1, 3, 0, 0, 2)
+        );
+
+        let lines = composer_layout("one\ntwo\nthree", 13, 20, 8);
+        assert_eq!(
+            (
+                lines.content_lines,
+                lines.height,
+                lines.scroll,
+                lines.cursor_row,
+                lines.cursor_col
+            ),
+            (3, 5, 0, 2, 5)
+        );
+
+        let trailing = composer_layout("ab\n", 3, 10, 8);
+        assert_eq!(
+            (
+                trailing.content_lines,
+                trailing.height,
+                trailing.scroll,
+                trailing.cursor_row,
+                trailing.cursor_col
+            ),
+            (2, 4, 0, 1, 0)
+        );
+
+        let wrapped = composer_layout("abcdefghij", 10, 4, 8);
+        assert_eq!(
+            (
+                wrapped.content_lines,
+                wrapped.height,
+                wrapped.scroll,
+                wrapped.cursor_row,
+                wrapped.cursor_col
+            ),
+            (3, 5, 0, 2, 2)
+        );
+
+        let words = composer_layout("hello world", 11, 8, 8);
+        assert_eq!(
+            (
+                words.content_lines,
+                words.height,
+                words.scroll,
+                words.cursor_row,
+                words.cursor_col
+            ),
+            (2, 4, 0, 1, 5)
+        );
+
+        let spaced = composer_layout("abcd efgh", 9, 4, 8);
+        assert_eq!(spaced.content_lines, 2);
+        assert_eq!(spaced.height, 4);
+        assert_eq!(spaced.cursor_row, 1);
+        assert_eq!(spaced.cursor_col, 3);
+
+        let mut draft = Vec::new();
+        for i in 0..12 {
+            draft.push(format!("l{i:02}"));
+        }
+        let text = draft.join("\n");
+        let end = text.chars().count();
+        let tall = composer_layout(&text, end, 20, 8);
+        assert_eq!(
+            (
+                tall.content_lines,
+                tall.height,
+                tall.scroll,
+                tall.cursor_row,
+                tall.cursor_col
+            ),
+            (12, 10, 4, 7, 3)
+        );
+
+        let top = composer_layout(&text, 0, 20, 8);
+        assert_eq!(
+            (top.scroll, top.cursor_row, top.cursor_col, top.height),
+            (0, 0, 0, 10)
+        );
+
+        let at = text.find("l10").unwrap();
+        let mid_cursor = text[..at].chars().count();
+        let mid = composer_layout(&text, mid_cursor, 20, 8);
+        assert_eq!((mid.scroll, mid.cursor_row, mid.cursor_col), (3, 7, 0));
+
+        let narrow = composer_layout("abcd", 4, 0, 8);
+        assert_eq!(
+            (narrow.content_lines, narrow.height, narrow.cursor_col),
+            (1, 3, 0)
+        );
+
+        assert_eq!(composer_max_lines(31), 8);
+        assert_eq!(composer_max_lines(9), 3);
+        assert_eq!(composer_max_lines(0), 1);
+    }
 }
