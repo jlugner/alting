@@ -811,6 +811,7 @@ pub struct AppState {
     pub modal: Option<Modal>,
     pub should_quit: bool,
     pub request_update: bool,
+    pub available_update: Option<String>,
 
     /// Layout rects recorded during render for mouse hit testing.
     pub sidebar_rect: ratatui::layout::Rect,
@@ -859,6 +860,7 @@ impl AppState {
             modal: None,
             should_quit: false,
             request_update: false,
+            available_update: None,
             sidebar_rect: ratatui::layout::Rect::default(),
             timeline_rect: ratatui::layout::Rect::default(),
             inspector_rect: ratatui::layout::Rect::default(),
