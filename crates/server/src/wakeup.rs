@@ -10,7 +10,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use sqlx::Row;
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -200,10 +200,22 @@ async fn persist_and_deliver_wake(
             if let Some(secret) = webhook_secret.filter(|s| !s.is_empty()) {
                 if let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) {
                     mac.update(trigger_json.as_bytes());
-                    let sig = format!("sha256={}", hex_encode(&mac.finalize().into_bytes()));
-                    req = req
-                        .header("X-Alting-Signature", sig.as_str())
-                        .header("X-Hub-Signature-256", sig.as_str());
+                    let alting_sig =
+                        format!("sha256={}", hex_encode(&mac.finalize().into_bytes()));
+                    req = req.header("X-Alting-Signature", alting_sig);
+                    let t = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let signed = format!("{t}.{trigger_json}");
+                    if let Ok(mut hub_mac) = HmacSha256::new_from_slice(secret.as_bytes()) {
+                        hub_mac.update(signed.as_bytes());
+                        let hub_sig = format!(
+                            "t={t},v1={}",
+                            hex_encode(&hub_mac.finalize().into_bytes())
+                        );
+                        req = req.header("X-Hub-Signature-256", hub_sig);
+                    }
                 }
             }
 
