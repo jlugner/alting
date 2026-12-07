@@ -1110,14 +1110,15 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
     match modal {
         Modal::Login(form) => {
             let is_register = form.mode == AuthMode::Register;
+            let is_create_owner = form.mode == AuthMode::CreateOwner;
             let modal_w = 66u16.min(area.width.saturating_sub(4)).max(36);
-            let modal_h = if is_register { 19 } else { 15 };
+            let modal_h = if form.mode == AuthMode::SignIn { 15 } else { 19 };
             let rect = centered_rect(modal_w, modal_h, area);
             frame.render_widget(Clear, rect);
-            let title = if is_register {
-                " Join Alting with Invite "
-            } else {
-                " Sign in to Alting "
+            let title = match form.mode {
+                AuthMode::SignIn => " Sign in to Alting ",
+                AuthMode::CreateOwner => " Create the server owner ",
+                AuthMode::Register => " Join Alting with Invite ",
             };
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -1141,33 +1142,31 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 .split(inner);
 
             // Tab switcher bar
-            let sign_in_style = if !is_register {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(FG_MUTED)
-            };
-            let join_style = if is_register {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(FG_MUTED)
-            };
-            let tabs = Line::from(vec![
-                Span::raw(" "),
-                Span::styled(
-                    if !is_register { "[ Sign In ]" } else { "  Sign In  " },
-                    sign_in_style,
-                ),
-                Span::styled("   ", Style::default().fg(FG_MUTED)),
-                Span::styled(
-                    if is_register {
-                        "[ Join with Invite ]"
-                    } else {
-                        "  Join with Invite  "
-                    },
-                    join_style,
-                ),
-            ]);
-            frame.render_widget(Paragraph::new(tabs), sections[0]);
+            let mut tabs = vec![Span::raw(" ")];
+            for (idx, (mode, label)) in [
+                (AuthMode::SignIn, "Sign In"),
+                (AuthMode::CreateOwner, "Create owner"),
+                (AuthMode::Register, "Join with Invite"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if idx > 0 {
+                    tabs.push(Span::styled("   ", Style::default().fg(FG_MUTED)));
+                }
+                if form.mode == mode {
+                    tabs.push(Span::styled(
+                        format!("[ {label} ]"),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ));
+                } else {
+                    tabs.push(Span::styled(
+                        format!("  {label}  "),
+                        Style::default().fg(FG_MUTED),
+                    ));
+                }
+            }
+            frame.render_widget(Paragraph::new(Line::from(tabs)), sections[0]);
 
             // Fields — keep values cleanly clipped to single line with tail visible when active
             let value_max = sections[1].width.saturating_sub(14) as usize;
@@ -1234,7 +1233,7 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 form.active_field == LoginField::Username,
             ));
             field_lines.push(Line::from(""));
-            if is_register {
+            if is_register || is_create_owner {
                 field_lines.push(field_line(
                     "Name",
                     &form.display_name,
@@ -1249,14 +1248,24 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 "••••••••",
                 form.active_field == LoginField::Password,
             ));
+            if is_create_owner {
+                let masked_confirm = "•".repeat(form.confirm_password.chars().count());
+                field_lines.push(Line::from(""));
+                field_lines.push(field_line(
+                    "Confirm",
+                    &masked_confirm,
+                    "repeat password",
+                    form.active_field == LoginField::ConfirmPassword,
+                ));
+            }
             frame.render_widget(Paragraph::new(field_lines), sections[1]);
 
             // Status / Error area
             if form.submitting {
-                let busy = if is_register {
-                    " Creating account & signing in…"
-                } else {
-                    " Signing in…"
+                let busy = match form.mode {
+                    AuthMode::SignIn => " Signing in…",
+                    AuthMode::CreateOwner => " Creating owner & signing in…",
+                    AuthMode::Register => " Creating account & signing in…",
                 };
                 frame.render_widget(
                     Paragraph::new(Span::styled(busy, Style::default().fg(ACCENT))),
@@ -1274,7 +1283,11 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             }
 
             // Pinned bottom keybind bar
-            let action = if is_register { "join" } else { "sign in" };
+            let action = match form.mode {
+                AuthMode::SignIn => "sign in",
+                AuthMode::CreateOwner => "create owner",
+                AuthMode::Register => "join",
+            };
             frame.render_widget(
                 Paragraph::new(Span::styled(
                     format!(" Tab next  ·  ←/→ mode  ·  Enter {action}  ·  Esc quit"),
