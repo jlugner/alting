@@ -60,7 +60,7 @@ async fn mcp_call(
 
 #[derive(Clone, Default)]
 struct WebhookCapture {
-    deliveries: Arc<Mutex<Vec<(Option<String>, String)>>>,
+    deliveries: Arc<Mutex<Vec<(Option<String>, Option<String>, String)>>>,
 }
 
 async fn webhook_sink(
@@ -72,8 +72,12 @@ async fn webhook_sink(
         .get("X-Alting-Signature")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let hub_sig = headers
+        .get("X-Hub-Signature-256")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let text = String::from_utf8_lossy(&body).to_string();
-    capture.deliveries.lock().await.push((sig, text));
+    capture.deliveries.lock().await.push((sig, hub_sig, text));
     StatusCode::OK
 }
 
@@ -462,16 +466,18 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
             "expected prompt_resolved and mention webhook deliveries, got {}",
             deliveries.len()
         );
-        for (sig, body_str) in deliveries.iter() {
+        for (sig, hub_sig, body_str) in deliveries.iter() {
             let sig_str = sig.as_deref().expect("X-Alting-Signature header");
+            let hub_sig_str = hub_sig.as_deref().expect("X-Hub-Signature-256 header");
+            assert_eq!(sig_str, hub_sig_str);
             assert!(verify_hmac(webhook_secret, body_str, sig_str));
         }
         assert!(deliveries
             .iter()
-            .any(|(_, b)| b.contains("prompt_resolved")));
+            .any(|(_, _, b)| b.contains("prompt_resolved")));
         assert!(deliveries
             .iter()
-            .any(|(_, b)| b.contains("check prod health")));
+            .any(|(_, _, b)| b.contains("check prod health")));
     }
 
     // Owner @jesper mentions @owner-bot -> DOES wake with CallerTrustTier::Owner

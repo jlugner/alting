@@ -201,7 +201,9 @@ async fn persist_and_deliver_wake(
                 if let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) {
                     mac.update(trigger_json.as_bytes());
                     let sig = format!("sha256={}", hex_encode(&mac.finalize().into_bytes()));
-                    req = req.header("X-Alting-Signature", sig);
+                    req = req
+                        .header("X-Alting-Signature", sig.as_str())
+                        .header("X-Hub-Signature-256", sig.as_str());
                 }
             }
 

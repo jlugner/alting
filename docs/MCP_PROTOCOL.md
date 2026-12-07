@@ -111,7 +111,7 @@ session_store = "~/.local/share/alting/sessions.db"
 ### Tier 3: Signed Outbound Webhooks & Direct Bot WebSocket
 - **Best for**: Cloud-hosted bot backends.
 - Configured per `agt_...` principal (`webhook_url`, `webhook_secret`).
-- Server dispatches `POST webhook_url` with `X-Alting-Signature: sha256=<hmac>` and expects `2xx` within 5s.
+- Server dispatches `POST webhook_url` and expects `2xx` within 5s. When `webhook_secret` is set, `X-Alting-Signature` and `X-Hub-Signature-256` both carry the same `sha256=<hex>` HMAC-SHA256 of the raw JSON body. Without a secret, the server sends neither header.
 - Alternatively, hosted bots can connect directly to `/api/v1/ws` as a persistent WebSocket client.
 
 ### Wake Trigger Rules & Caller Policy (When Does a Bot Wake?)
