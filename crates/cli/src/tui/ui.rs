@@ -248,25 +248,30 @@ fn draw_sidebar(frame: &mut Frame, state: &AppState, area: Rect) {
             String::new()
         };
 
-        let max_label = area
-            .width
-            .saturating_sub(4 + badge.len() as u16)
-            .max(4) as usize;
+        let max_label = area.width.saturating_sub(4 + badge.len() as u16).max(4) as usize;
         let label = truncate_str(&entry.label(), max_label);
 
         let mut text_style = Style::default().fg(FG_PRIMARY);
         if is_active_channel {
-            text_style = Style::default().fg(active_color).add_modifier(Modifier::BOLD);
+            text_style = Style::default()
+                .fg(active_color)
+                .add_modifier(Modifier::BOLD);
         } else if unread > 0 {
             text_style = text_style.add_modifier(Modifier::BOLD);
         }
         if is_cursor {
-            text_style = Style::default().fg(active_color).add_modifier(Modifier::BOLD);
+            text_style = Style::default()
+                .fg(active_color)
+                .add_modifier(Modifier::BOLD);
         } else if !is_active_channel && unread == 0 {
             text_style = Style::default().fg(Color::Gray);
         }
 
-        let mut spans = vec![gutter, Span::styled(prefix, prefix_style), Span::styled(label, text_style)];
+        let mut spans = vec![
+            gutter,
+            Span::styled(prefix, prefix_style),
+            Span::styled(label, text_style),
+        ];
         if !badge.is_empty() {
             spans.push(Span::styled(
                 badge,
@@ -336,7 +341,10 @@ fn draw_center(frame: &mut Frame, state: &mut AppState, area: Rect) {
                 "  Delete selected message? ",
                 Style::default().fg(ERR_COLOR).add_modifier(Modifier::BOLD),
             ),
-            Span::styled("d / Enter confirm  ·  Esc cancel", Style::default().fg(FG_MUTED)),
+            Span::styled(
+                "d / Enter confirm  ·  Esc cancel",
+                Style::default().fg(FG_MUTED),
+            ),
         ]);
         frame.render_widget(Paragraph::new(confirm), chunks[next_idx]);
         next_idx += 1;
@@ -370,7 +378,12 @@ fn draw_center(frame: &mut Frame, state: &mut AppState, area: Rect) {
         if let Some((_, _, query)) = state.composer.active_mention() {
             let candidates = state.mention_candidates(&query);
             if !candidates.is_empty() {
-                draw_mention_popup(frame, &candidates, state.composer.mention_index, composer_area);
+                draw_mention_popup(
+                    frame,
+                    &candidates,
+                    state.composer.mention_index,
+                    composer_area,
+                );
             }
         }
     }
@@ -442,7 +455,10 @@ fn draw_channel_header(frame: &mut Frame, state: &AppState, area: Rect) {
 
     let header_chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(10), Constraint::Length(right_width.min(area.width / 2))])
+        .constraints([
+            Constraint::Min(10),
+            Constraint::Length(right_width.min(area.width / 2)),
+        ])
         .split(area);
 
     frame.render_widget(Paragraph::new(Line::from(left_spans)), header_chunks[0]);
@@ -485,7 +501,9 @@ fn draw_timeline(frame: &mut Frame, state: &AppState, area: Rect) {
     for (idx, msg) in state.messages.iter().enumerate() {
         let prev = idx.checked_sub(1).and_then(|i| state.messages.get(i));
         let grouped = prev
-            .map(|p| p.author.id == msg.author.id && (msg.created_at - p.created_at).abs() < 300_000)
+            .map(|p| {
+                p.author.id == msg.author.id && (msg.created_at - p.created_at).abs() < 300_000
+            })
             .unwrap_or(false);
         let is_selected = is_timeline_focused && state.selected_message_idx == Some(idx);
         let is_pinned = state.pinned_ids.contains(&msg.id);
@@ -765,7 +783,10 @@ fn render_message_lines(
             } else {
                 Style::default().fg(FG_MUTED)
             };
-            spans.push(Span::styled(format!("{} {}", group.emoji, group.count), style));
+            spans.push(Span::styled(
+                format!("{} {}", group.emoji, group.count),
+                style,
+            ));
         }
         out.push(Line::from(spans));
     }
@@ -826,10 +847,7 @@ fn render_block_lines(
                 out.push(Line::from(vec![
                     gutter.clone(),
                     bar.clone(),
-                    Span::styled(
-                        truncate_str(line, max_width),
-                        Style::default().fg(color),
-                    ),
+                    Span::styled(truncate_str(line, max_width), Style::default().fg(color)),
                 ]));
             }
             let total_lines = content.lines().count();
@@ -873,7 +891,10 @@ fn render_block_lines(
                     gutter.clone(),
                     bar.clone(),
                     Span::styled(
-                        truncate_str(&format!("  {} — {}{dur}", step.name, step.summary), max_width),
+                        truncate_str(
+                            &format!("  {} — {}{dur}", step.name, step.summary),
+                            max_width,
+                        ),
                         Style::default().fg(FG_MUTED),
                     ),
                 ]));
@@ -965,7 +986,10 @@ fn render_block_lines(
                     gutter.clone(),
                     bar,
                     Span::styled(
-                        truncate_str(&format!("{}  (press a to resolve)", opts.join("  ")), max_width),
+                        truncate_str(
+                            &format!("{}  (press a to resolve)", opts.join("  ")),
+                            max_width,
+                        ),
                         Style::default().fg(ACCENT),
                     ),
                 ]));
@@ -1109,16 +1133,19 @@ fn draw_footer(frame: &mut Frame, state: &AppState, area: Rect) {
 fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
     match modal {
         Modal::Login(form) => {
-            let is_register = form.mode == AuthMode::Register;
+            let (title, modal_h, busy, action) = match form.mode {
+                AuthMode::SignIn => (" Sign in to Alting ", 15, " Signing in…", "sign in"),
+                AuthMode::CreateOwner => (" Create owner ", 19, " Creating owner…", "create owner"),
+                AuthMode::Register => (
+                    " Join Alting with Invite ",
+                    19,
+                    " Creating account & signing in…",
+                    "join",
+                ),
+            };
             let modal_w = 66u16.min(area.width.saturating_sub(4)).max(36);
-            let modal_h = if is_register { 19 } else { 15 };
             let rect = centered_rect(modal_w, modal_h, area);
             frame.render_widget(Clear, rect);
-            let title = if is_register {
-                " Join Alting with Invite "
-            } else {
-                " Sign in to Alting "
-            };
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
@@ -1141,31 +1168,23 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 .split(inner);
 
             // Tab switcher bar
-            let sign_in_style = if !is_register {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(FG_MUTED)
-            };
-            let join_style = if is_register {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(FG_MUTED)
+            let tab = |mode: AuthMode, label: &str| {
+                if form.mode == mode {
+                    Span::styled(
+                        format!("[ {label} ]"),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::styled(format!("  {label}  "), Style::default().fg(FG_MUTED))
+                }
             };
             let tabs = Line::from(vec![
                 Span::raw(" "),
-                Span::styled(
-                    if !is_register { "[ Sign In ]" } else { "  Sign In  " },
-                    sign_in_style,
-                ),
+                tab(AuthMode::SignIn, "Sign In"),
                 Span::styled("   ", Style::default().fg(FG_MUTED)),
-                Span::styled(
-                    if is_register {
-                        "[ Join with Invite ]"
-                    } else {
-                        "  Join with Invite  "
-                    },
-                    join_style,
-                ),
+                tab(AuthMode::CreateOwner, "Create owner"),
+                Span::styled("   ", Style::default().fg(FG_MUTED)),
+                tab(AuthMode::Register, "Join with Invite"),
             ]);
             frame.render_widget(Paragraph::new(tabs), sections[0]);
 
@@ -1189,10 +1208,7 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             let field_line = |label: &str, value: &str, placeholder: &str, active: bool| {
                 let marker = if active { "▎" } else { " " };
                 let (display, style) = if value.is_empty() && !placeholder.is_empty() {
-                    (
-                        placeholder.to_string(),
-                        Style::default().fg(FG_MUTED),
-                    )
+                    (placeholder.to_string(), Style::default().fg(FG_MUTED))
                 } else if active {
                     (
                         fit_val(value, true),
@@ -1209,55 +1225,45 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             };
 
             let masked = "•".repeat(form.password.chars().count());
-            let mut field_lines = vec![
-                field_line(
-                    "Server",
-                    &form.url,
-                    "https://... or paste invite link",
-                    form.active_field == LoginField::Url,
-                ),
-                Line::from(""),
-            ];
-            if is_register {
+            let masked_confirm = "•".repeat(form.password_confirm.chars().count());
+            let mut field_lines = Vec::new();
+            for &field in form.fields() {
+                let (label, value, placeholder) = match field {
+                    LoginField::Url => (
+                        "Server",
+                        form.url.as_str(),
+                        "https://... or paste invite link",
+                    ),
+                    LoginField::InviteCode => {
+                        ("Invite", form.invite_code.as_str(), "paste invite code")
+                    }
+                    LoginField::Username => {
+                        ("Username", form.username.as_str(), "handle (lowercase)")
+                    }
+                    LoginField::DisplayName => {
+                        ("Name", form.display_name.as_str(), "optional display name")
+                    }
+                    LoginField::Password => ("Password", masked.as_str(), "••••••••"),
+                    LoginField::PasswordConfirm => (
+                        "Confirm",
+                        masked_confirm.as_str(),
+                        "type the password again",
+                    ),
+                };
+                if !field_lines.is_empty() {
+                    field_lines.push(Line::from(""));
+                }
                 field_lines.push(field_line(
-                    "Invite",
-                    &form.invite_code,
-                    "paste invite code",
-                    form.active_field == LoginField::InviteCode,
+                    label,
+                    value,
+                    placeholder,
+                    form.active_field == field,
                 ));
-                field_lines.push(Line::from(""));
             }
-            field_lines.push(field_line(
-                "Username",
-                &form.username,
-                "handle (lowercase)",
-                form.active_field == LoginField::Username,
-            ));
-            field_lines.push(Line::from(""));
-            if is_register {
-                field_lines.push(field_line(
-                    "Name",
-                    &form.display_name,
-                    "optional display name",
-                    form.active_field == LoginField::DisplayName,
-                ));
-                field_lines.push(Line::from(""));
-            }
-            field_lines.push(field_line(
-                "Password",
-                &masked,
-                "••••••••",
-                form.active_field == LoginField::Password,
-            ));
             frame.render_widget(Paragraph::new(field_lines), sections[1]);
 
             // Status / Error area
             if form.submitting {
-                let busy = if is_register {
-                    " Creating account & signing in…"
-                } else {
-                    " Signing in…"
-                };
                 frame.render_widget(
                     Paragraph::new(Span::styled(busy, Style::default().fg(ACCENT))),
                     sections[2],
@@ -1274,7 +1280,6 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             }
 
             // Pinned bottom keybind bar
-            let action = if is_register { "join" } else { "sign in" };
             frame.render_widget(
                 Paragraph::new(Span::styled(
                     format!(" Tab next  ·  ←/→ mode  ·  Enter {action}  ·  Esc quit"),
@@ -1290,7 +1295,10 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(ACCENT))
-                .title(Span::styled(" Jump or Search (Ctrl+K) ", Style::default().add_modifier(Modifier::BOLD)));
+                .title(Span::styled(
+                    " Jump or Search (Ctrl+K) ",
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
             let inner = block.inner(rect);
             frame.render_widget(block, rect);
 
@@ -1373,7 +1381,10 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(ACCENT))
-                .title(Span::styled(" Create Channel ", Style::default().add_modifier(Modifier::BOLD)));
+                .title(Span::styled(
+                    " Create Channel ",
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
             let inner = block.inner(rect);
             frame.render_widget(block, rect);
 
@@ -1393,19 +1404,34 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             };
             let mut lines = vec![
                 Line::from(""),
-                row("Name", &form.name, form.active_field == CreateChannelField::Name),
+                row(
+                    "Name",
+                    &form.name,
+                    form.active_field == CreateChannelField::Name,
+                ),
                 Line::from(""),
-                row("Topic", &form.topic, form.active_field == CreateChannelField::Topic),
+                row(
+                    "Topic",
+                    &form.topic,
+                    form.active_field == CreateChannelField::Topic,
+                ),
                 Line::from(""),
                 row(
                     "Private",
-                    if form.is_private { "[x] Yes (Space)" } else { "[ ] No (Space)" },
+                    if form.is_private {
+                        "[x] Yes (Space)"
+                    } else {
+                        "[ ] No (Space)"
+                    },
                     form.active_field == CreateChannelField::Private,
                 ),
                 Line::from(""),
             ];
             if let Some(ref err) = form.error {
-                lines.push(Line::from(Span::styled(format!(" {err}"), Style::default().fg(ERR_COLOR))));
+                lines.push(Line::from(Span::styled(
+                    format!(" {err}"),
+                    Style::default().fg(ERR_COLOR),
+                )));
             } else {
                 lines.push(Line::from(Span::styled(
                     " Tab next  ·  Enter create  ·  Esc cancel",
@@ -1422,7 +1448,10 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(ACCENT))
-                .title(Span::styled(" Resolve Prompt ", Style::default().add_modifier(Modifier::BOLD)));
+                .title(Span::styled(
+                    " Resolve Prompt ",
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
             let inner = block.inner(rect);
             frame.render_widget(block, rect);
 
@@ -1440,7 +1469,10 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 let box_str = if checked { "[x] " } else { "[ ] " };
                 lines.push(Line::from(vec![
                     Span::styled(marker, Style::default().fg(ACCENT)),
-                    Span::styled(box_str, Style::default().fg(if checked { OK_COLOR } else { FG_MUTED })),
+                    Span::styled(
+                        box_str,
+                        Style::default().fg(if checked { OK_COLOR } else { FG_MUTED }),
+                    ),
                     Span::styled(
                         opt.label.clone(),
                         if is_cur {
@@ -1454,14 +1486,20 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             if p.allow_comment {
                 lines.push(Line::from(""));
                 lines.push(Line::from(vec![
-                    Span::styled(if p.editing_comment { "▎" } else { " " }, Style::default().fg(ACCENT)),
+                    Span::styled(
+                        if p.editing_comment { "▎" } else { " " },
+                        Style::default().fg(ACCENT),
+                    ),
                     Span::styled("Comment: ", Style::default().fg(FG_MUTED)),
                     Span::raw(p.comment.clone()),
                 ]));
             }
             lines.push(Line::from(""));
             if let Some(ref err) = p.error {
-                lines.push(Line::from(Span::styled(format!(" {err}"), Style::default().fg(ERR_COLOR))));
+                lines.push(Line::from(Span::styled(
+                    format!(" {err}"),
+                    Style::default().fg(ERR_COLOR),
+                )));
             } else {
                 lines.push(Line::from(Span::styled(
                     " j/k move  ·  Space toggle  ·  Tab comment  ·  Enter submit  ·  Esc cancel",
@@ -1477,7 +1515,10 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(ACCENT))
-                .title(Span::styled(" Alting TUI Shortcuts ", Style::default().add_modifier(Modifier::BOLD)));
+                .title(Span::styled(
+                    " Alting TUI Shortcuts ",
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
             let inner = block.inner(rect);
             frame.render_widget(block, rect);
 

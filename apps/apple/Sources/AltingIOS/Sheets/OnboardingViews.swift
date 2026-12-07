@@ -246,6 +246,9 @@ struct ServerConnectForm: View {
             .sensoryFeedback(.error, trigger: errorMessage) { _, new in new != nil }
         }
         .animation(.snappy, value: mode)
+        .task {
+            await suggestBootstrapIfUnclaimed()
+        }
     }
 
     private func field<Content: View>(_ label: String, systemImage: String, @ViewBuilder content: () -> Content) -> some View {
@@ -303,8 +306,21 @@ struct ServerConnectForm: View {
                 onConnected()
             } catch {
                 errorMessage = AltingFormatters.errorMessage(error)
+                if mode == .signIn, await appModel.serverNeedsOwner(url: cleanUrl) == true {
+                    errorMessage = "This server has no owner yet; create one"
+                    mode = .bootstrap
+                }
             }
             isSubmitting = false
         }
+    }
+
+    private func suggestBootstrapIfUnclaimed() async {
+        guard mode == .signIn else { return }
+        guard username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard await appModel.serverNeedsOwner(url: serverUrl) == true else { return }
+        guard mode == .signIn else { return }
+        guard username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        mode = .bootstrap
     }
 }

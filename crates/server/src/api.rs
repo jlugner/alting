@@ -58,12 +58,16 @@ async fn resolve_channel_id(
 }
 
 pub async fn health(State(state): State<AppState>) -> Result<Json<serde_json::Value>, AppError> {
-    sqlx::query("SELECT 1").execute(&state.pool).await?;
+    let human_count: i64 = sqlx::query("SELECT COUNT(*) AS cnt FROM human_accounts")
+        .fetch_one(&state.pool)
+        .await?
+        .try_get("cnt")?;
     Ok(Json(json!({
         "status": "ok",
         "service": "alting-server",
         "storage_backend": state.storage.backend_kind().as_str(),
         "max_upload_bytes": state.max_upload_bytes,
+        "bootstrapped": human_count > 0,
     })))
 }
 

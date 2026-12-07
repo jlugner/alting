@@ -149,6 +149,28 @@ public final class AppModel {
         try? SavedServerStore.save(workspaces.map(\.server), baseDirectory: dataDirectory)
     }
 
+    /// `true` when `GET /health` says `bootstrapped` is false.
+    /// `nil` when the server cannot be asked, or the field is missing.
+    public func serverNeedsOwner(url: String) async -> Bool? {
+        let base = normalizeServerURL(url)
+        guard !base.isEmpty, let healthURL = URL(string: base + "/health") else {
+            return nil
+        }
+        var request = URLRequest(url: healthURL)
+        request.timeoutInterval = 3
+        guard
+            let (data, response) = try? await URLSession.shared.data(for: request),
+            let http = response as? HTTPURLResponse,
+            (200..<300).contains(http.statusCode),
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        let bootstrapped = (json["bootstrapped"] as? Bool)
+            ?? (json["bootstrapped"] as? NSNumber)?.boolValue
+        return bootstrapped.map { !$0 }
+    }
+
     // MARK: - Private helpers
 
     private func requireEngine() throws -> FfiClientEngine {
