@@ -217,6 +217,7 @@ impl ComposerState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthMode {
     SignIn,
+    CreateOwner,
     Register,
 }
 
@@ -227,6 +228,7 @@ pub enum LoginField {
     Username,
     DisplayName,
     Password,
+    ConfirmPassword,
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +239,8 @@ pub struct LoginModal {
     pub username: String,
     pub display_name: String,
     pub password: String,
+    pub confirm_password: String,
+    pub server_bootstrapped: Option<bool>,
     pub active_field: LoginField,
     pub submitting: bool,
     pub error: Option<String>,
@@ -258,6 +262,8 @@ impl LoginModal {
             username: default_user.unwrap_or_default(),
             display_name: String::new(),
             password: String::new(),
+            confirm_password: String::new(),
+            server_bootstrapped: None,
             active_field,
             submitting: false,
             error: None,
@@ -279,6 +285,8 @@ impl LoginModal {
             username: String::new(),
             display_name: String::new(),
             password: String::new(),
+            confirm_password: String::new(),
+            server_bootstrapped: None,
             active_field,
             submitting: false,
             error: None,
@@ -291,19 +299,76 @@ impl LoginModal {
         }
         self.mode = mode;
         self.error = None;
-        if mode == AuthMode::SignIn
-            && matches!(self.active_field, LoginField::InviteCode | LoginField::DisplayName)
-        {
-            self.active_field = LoginField::Username;
-        } else if mode == AuthMode::Register && self.invite_code.trim().is_empty() {
+        if mode == AuthMode::Register && self.invite_code.trim().is_empty() {
             self.active_field = LoginField::InviteCode;
+            return;
+        }
+        if !self.fields().contains(&self.active_field) {
+            self.active_field = LoginField::Username;
         }
     }
 
+    pub fn cycle_mode(&mut self, forward: bool) {
+        let order = [AuthMode::SignIn, AuthMode::CreateOwner, AuthMode::Register];
+        let idx = order
+            .iter()
+            .position(|mode| *mode == self.mode)
+            .unwrap_or(0);
+        let next = if forward {
+            order[(idx + 1) % order.len()]
+        } else {
+            order[(idx + order.len() - 1) % order.len()]
+        };
+        self.set_mode(next);
+    }
+
     pub fn toggle_mode(&mut self) {
+        self.cycle_mode(true);
+    }
+
+    pub fn submit_block(&self) -> Option<&'static str> {
         match self.mode {
-            AuthMode::SignIn => self.set_mode(AuthMode::Register),
-            AuthMode::Register => self.set_mode(AuthMode::SignIn),
+            AuthMode::SignIn => {
+                if self.url.trim().is_empty()
+                    || self.username.trim().is_empty()
+                    || self.password.is_empty()
+                {
+                    Some("Enter server URL, username, and password.")
+                } else {
+                    None
+                }
+            }
+            AuthMode::Register => {
+                if self.url.trim().is_empty()
+                    || self.invite_code.trim().is_empty()
+                    || self.username.trim().is_empty()
+                    || self.password.is_empty()
+                {
+                    Some("Enter server URL, invite code, username, and password.")
+                } else {
+                    None
+                }
+            }
+            AuthMode::CreateOwner => {
+                if self.url.trim().is_empty()
+                    || self.username.trim().is_empty()
+                    || self.password.is_empty()
+                {
+                    Some("Enter server URL, username, and password.")
+                } else if self.password != self.confirm_password {
+                    Some("Passwords do not match.")
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn sign_in_failure_message(&self, api_error: &str) -> String {
+        if self.mode == AuthMode::SignIn && self.server_bootstrapped == Some(false) {
+            "This server has no owner yet.".to_string()
+        } else {
+            api_error.to_string()
         }
     }
 
@@ -328,6 +393,13 @@ impl LoginModal {
     pub fn fields(&self) -> &'static [LoginField] {
         match self.mode {
             AuthMode::SignIn => &[LoginField::Url, LoginField::Username, LoginField::Password],
+            AuthMode::CreateOwner => &[
+                LoginField::Url,
+                LoginField::Username,
+                LoginField::DisplayName,
+                LoginField::Password,
+                LoginField::ConfirmPassword,
+            ],
             AuthMode::Register => &[
                 LoginField::Url,
                 LoginField::InviteCode,
@@ -363,6 +435,7 @@ impl LoginModal {
             LoginField::Username => &mut self.username,
             LoginField::DisplayName => &mut self.display_name,
             LoginField::Password => &mut self.password,
+            LoginField::ConfirmPassword => &mut self.confirm_password,
         }
     }
 }
@@ -957,16 +1030,46 @@ impl AppState {
         if channel.kind != ChannelKind::Dm {
             return None;
         }
-        let raw = channel.name.as_deref()?;
-        let clean = raw.strip_prefix('@').unwrap_or(raw);
+        let named = channel.name.as_deref().and_then(|raw| {
+            let clean = raw.strip_prefix('@').unwrap_or(raw);
+            self.principal_by_handle(clean)
+        });
+        let me_id = self.me.as_ref().map(|me| &me.id);
+        if let Some(peer) = named.clone() {
+            if me_id != Some(&peer.id) {
+                return Some(peer);
+            }
+        }
+        if me_id != Some(&channel.created_by) {
+            if let Some(creator) = self.principal_by_id(&channel.created_by) {
+                return Some(creator);
+            }
+        }
+        named
+    }
+
+    fn principal_by_handle(&self, handle: &str) -> Option<PrincipalView> {
         self.principals
             .iter()
-            .find(|p| p.handle.eq_ignore_ascii_case(clean))
+            .find(|p| p.handle.eq_ignore_ascii_case(handle))
             .cloned()
             .or_else(|| {
                 self.agents
                     .iter()
-                    .find(|a| a.principal.handle.eq_ignore_ascii_case(clean))
+                    .find(|a| a.principal.handle.eq_ignore_ascii_case(handle))
+                    .map(|a| a.principal.clone())
+            })
+    }
+
+    fn principal_by_id(&self, id: &PrincipalId) -> Option<PrincipalView> {
+        self.principals
+            .iter()
+            .find(|p| &p.id == id)
+            .cloned()
+            .or_else(|| {
+                self.agents
+                    .iter()
+                    .find(|a| &a.principal.id == id)
                     .map(|a| a.principal.clone())
             })
     }
@@ -1187,11 +1290,27 @@ impl AppState {
             }
             "channel.created" => {
                 if let Ok(ch) = serde_json::from_value::<ChannelView>(event.payload) {
-                    if let Some(existing) = self.channels.iter_mut().find(|c| c.id == ch.id) {
-                        *existing = ch;
-                    } else {
-                        self.channels.push(ch);
-                    }
+                    self.upsert_channel(ch);
+                }
+            }
+            "channel.member_joined" => {
+                if let Some(ch) = event
+                    .payload
+                    .get("channel")
+                    .cloned()
+                    .and_then(|value| serde_json::from_value::<ChannelView>(value).ok())
+                {
+                    self.upsert_channel(ch);
+                }
+            }
+            "principal.created" => {
+                if let Ok(principal) = serde_json::from_value::<PrincipalView>(event.payload) {
+                    self.upsert_principal(principal);
+                }
+            }
+            "agent.created" => {
+                if let Ok(agent) = serde_json::from_value::<AgentConfigView>(event.payload) {
+                    self.upsert_agent(agent);
                 }
             }
             "prompt.resolved" => {
@@ -1200,6 +1319,32 @@ impl AppState {
                 }
             }
             _ => {}
+        }
+    }
+
+    pub fn upsert_channel(&mut self, channel: ChannelView) {
+        if let Some(existing) = self.channels.iter_mut().find(|c| c.id == channel.id) {
+            *existing = channel;
+        } else {
+            self.channels.push(channel);
+        }
+    }
+
+    pub fn upsert_principal(&mut self, principal: PrincipalView) {
+        if let Some(existing) = self.principals.iter_mut().find(|p| p.id == principal.id) {
+            *existing = principal;
+        } else {
+            self.principals.push(principal);
+        }
+    }
+
+    pub fn upsert_agent(&mut self, agent: AgentConfigView) {
+        self.upsert_principal(agent.principal.clone());
+        if let Some(existing) = self.agents.iter_mut().find(|a| a.principal.id == agent.principal.id)
+        {
+            *existing = agent;
+        } else {
+            self.agents.push(agent);
         }
     }
 

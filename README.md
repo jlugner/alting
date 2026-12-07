@@ -75,6 +75,20 @@ ALTING_UPLOAD_DIR=./uploads \
   ./target/release/alting-server
 ```
 
+Claim the first owner without putting the password in shell history. The command prompts twice, with no echo:
+
+```bash
+alting bootstrap --url http://127.0.0.1:8080 --username dev
+```
+
+`--url` and `--token` work before or after the subcommand. `--password` still sets the password in one step, and that value is saved in shell history. `--password-stdin` reads one line and skips the confirmation prompt:
+
+```bash
+printf '%s\n' "$ALTING_PASSWORD" | alting bootstrap --url http://127.0.0.1:8080 --username dev --password-stdin
+```
+
+`GET /health` includes `"bootstrapped": false` until that first owner exists. The TUI sign-in screen reads the field and offers **Create owner**. A failed sign-in on that server says "This server has no owner yet."
+
 Expose privately to your devices over Tailscale HTTPS with:
 
 ```bash

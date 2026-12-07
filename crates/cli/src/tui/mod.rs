@@ -4,10 +4,11 @@ mod ui;
 use crate::config::{save_config, CliConfig};
 use alting_core::AltingClient;
 use alting_protocol::{
-    AgentConfigView, ChannelId, ChannelKind, ChannelView, CreateChannelRequest,
-    CreateInviteRequest, EventEnvelope, ListMessagesQuery, LoginRequest, MessageBlock, MessageId,
-    MessageView, PrincipalId, PrincipalView, PromptStyle, RegisterRequest, ResolvePromptRequest,
-    SearchHit, SearchQuery, SendMessageRequest, ServerFrame, UpdateMessageRequest,
+    AgentConfigView, BootstrapOwnerRequest, ChannelId, ChannelKind, ChannelView,
+    CreateChannelRequest, CreateInviteRequest, EventEnvelope, ListMessagesQuery, LoginRequest,
+    MessageBlock, MessageId, MessageView, PrincipalId, PrincipalView, PromptStyle, RegisterRequest,
+    ResolvePromptRequest, SearchHit, SearchQuery, SendMessageRequest, ServerFrame,
+    UpdateMessageRequest,
 };
 use clap::Args;
 use crossterm::{
@@ -62,6 +63,10 @@ enum BackendMsg {
         me: PrincipalView,
     },
     LoginFailed(String),
+    ClaimStatus {
+        url: String,
+        bootstrapped: bool,
+    },
     BootstrapLoaded {
         me: PrincipalView,
         channels: Vec<ChannelView>,
@@ -175,10 +180,17 @@ pub async fn run_tui(
                 (server_url.clone(), invite_arg.trim().to_string())
             };
         state.server_url = target_url.clone();
-        state.modal = Some(Modal::Login(LoginModal::for_invite(target_url, invite_code)));
+        state.modal = Some(Modal::Login(LoginModal::for_invite(
+            target_url,
+            invite_code,
+        )));
     } else if has_token {
         spawn_bootstrap(client.clone(), tx.clone());
-        ws_handle = Some(spawn_ws_loop(client.clone(), tx.clone(), ws_stop_rx.clone()));
+        ws_handle = Some(spawn_ws_loop(
+            client.clone(),
+            tx.clone(),
+            ws_stop_rx.clone(),
+        ));
     } else {
         state.connection = ConnectionState::Disconnected;
         let modal = if let Some(parsed) = crate::invite_link::parse_invite_link(&server_url) {
@@ -188,6 +200,10 @@ pub async fn run_tui(
             LoginModal::new(server_url.clone(), cfg.username.clone())
         };
         state.modal = Some(Modal::Login(modal));
+    }
+
+    if let Some(Modal::Login(form)) = state.modal.as_ref() {
+        spawn_claim_probe(form.url.clone(), tx.clone());
     }
 
     let mut events = EventStream::new();
@@ -267,6 +283,7 @@ fn handle_backend_msg(
             state.connection = ConnectionState::Disconnected;
             let mut modal = LoginModal::new(state.server_url.clone(), cfg.username.clone());
             modal.error = reason;
+            spawn_claim_probe(modal.url.clone(), tx.clone());
             state.modal = Some(Modal::Login(modal));
         }
         BackendMsg::LoggedIn {
@@ -284,12 +301,27 @@ fn handle_backend_msg(
                 h.abort();
             }
             spawn_bootstrap(client.clone(), tx.clone());
-            *ws_handle = Some(spawn_ws_loop(client.clone(), tx.clone(), ws_stop_rx.clone()));
+            *ws_handle = Some(spawn_ws_loop(
+                client.clone(),
+                tx.clone(),
+                ws_stop_rx.clone(),
+            ));
         }
         BackendMsg::LoginFailed(err) => {
             if let Some(Modal::Login(ref mut form)) = state.modal {
                 form.submitting = false;
-                form.error = Some(err);
+                form.error = Some(form.sign_in_failure_message(&err));
+            }
+        }
+        BackendMsg::ClaimStatus { url, bootstrapped } => {
+            if let Some(Modal::Login(ref mut form)) = state.modal {
+                if form.url.trim() == url.trim() {
+                    form.server_bootstrapped = Some(bootstrapped);
+                    if form.error.as_deref() == Some("invalid username or password") {
+                        form.error =
+                            Some(form.sign_in_failure_message("invalid username or password"));
+                    }
+                }
             }
         }
         BackendMsg::BootstrapLoaded {
@@ -358,11 +390,7 @@ fn handle_backend_msg(
         }
         BackendMsg::ChannelOpened(ch) => {
             let ch_id = ch.id.clone();
-            if let Some(existing) = state.channels.iter_mut().find(|c| c.id == ch.id) {
-                *existing = ch;
-            } else {
-                state.channels.push(ch);
-            }
+            state.upsert_channel(ch);
             if matches!(state.modal, Some(Modal::CreateChannel(_))) {
                 state.modal = None;
             }
@@ -412,7 +440,10 @@ fn handle_backend_msg(
             spawn_bootstrap(client.clone(), tx.clone());
         }
         BackendMsg::InviteCode(code) => {
-            state.modal = Some(Modal::Invite(InviteModal::from_code(&state.server_url, &code)));
+            state.modal = Some(Modal::Invite(InviteModal::from_code(
+                &state.server_url,
+                &code,
+            )));
         }
         BackendMsg::Toast(msg, is_err) => {
             if is_err {
@@ -542,7 +573,8 @@ fn handle_composer_key(
                 c.mention_index = (c.mention_index + len - 1) % len;
                 return;
             }
-            if state.active_composer().is_cursor_on_top_line() && state.editing_message_id.is_none() {
+            if state.active_composer().is_cursor_on_top_line() && state.editing_message_id.is_none()
+            {
                 if is_thread {
                     let count = state.thread_messages().len();
                     if count > 0 {
@@ -623,9 +655,15 @@ fn handle_sidebar_key(
             state.should_quit = true;
         }
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
-        KeyCode::Char('/') => state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default())),
-        KeyCode::Char('c') => state.modal = Some(Modal::CreateChannel(CreateChannelModal::default())),
-        KeyCode::Char('b') => state.modal = Some(Modal::AddBot(AddBotModal::Form(AddBotForm::default()))),
+        KeyCode::Char('/') => {
+            state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default()))
+        }
+        KeyCode::Char('c') => {
+            state.modal = Some(Modal::CreateChannel(CreateChannelModal::default()))
+        }
+        KeyCode::Char('b') => {
+            state.modal = Some(Modal::AddBot(AddBotModal::Form(AddBotForm::default())))
+        }
         KeyCode::Char('n') => open_invite(state, client, tx),
         KeyCode::Char('j') | KeyCode::Down => {
             if !entries.is_empty() {
@@ -669,9 +707,15 @@ fn handle_timeline_key(
             state.should_quit = true;
         }
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
-        KeyCode::Char('/') => state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default())),
-        KeyCode::Char('c') => state.modal = Some(Modal::CreateChannel(CreateChannelModal::default())),
-        KeyCode::Char('b') => state.modal = Some(Modal::AddBot(AddBotModal::Form(AddBotForm::default()))),
+        KeyCode::Char('/') => {
+            state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default()))
+        }
+        KeyCode::Char('c') => {
+            state.modal = Some(Modal::CreateChannel(CreateChannelModal::default()))
+        }
+        KeyCode::Char('b') => {
+            state.modal = Some(Modal::AddBot(AddBotModal::Form(AddBotForm::default())))
+        }
         KeyCode::Char('n') => open_invite(state, client, tx),
         KeyCode::Char('i') => {
             state.pending_delete_id = None;
@@ -859,8 +903,7 @@ fn handle_selected_message_action(
                 state.pending_delete_id = None;
                 return;
             }
-            if state.inspector == Some(InspectorKind::Thread)
-                && state.focus == FocusPane::Inspector
+            if state.inspector == Some(InspectorKind::Thread) && state.focus == FocusPane::Inspector
             {
                 state.focus = FocusPane::InspectorComposer;
             } else {
@@ -902,7 +945,12 @@ fn handle_selected_message_action(
             } else {
                 state.pinned_ids.insert(selected.id.clone());
             }
-            spawn_toggle_pin(client.clone(), selected.id.clone(), !currently_pinned, tx.clone());
+            spawn_toggle_pin(
+                client.clone(),
+                selected.id.clone(),
+                !currently_pinned,
+                tx.clone(),
+            );
         }
         KeyCode::Char(d @ ('1' | '2' | '3' | '4')) => {
             let idx = (d as u8 - b'1') as usize;
@@ -998,7 +1046,10 @@ fn handle_modal_key(
 
     match modal {
         Modal::Help => {
-            if !matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
+            if !matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
+            ) {
                 state.modal = Some(Modal::Help);
             }
         }
@@ -1009,19 +1060,22 @@ fn handle_modal_key(
             }
             if !form.submitting {
                 match key.code {
-                    KeyCode::Left => form.set_mode(AuthMode::SignIn),
-                    KeyCode::Right => form.set_mode(AuthMode::Register),
+                    KeyCode::Left => form.cycle_mode(false),
+                    KeyCode::Right => form.cycle_mode(true),
                     KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         form.toggle_mode();
                     }
                     KeyCode::Tab | KeyCode::Down => {
-                        if form.active_field == LoginField::Url {
-                            if form.apply_invite_link_if_present() {
-                                state.modal = Some(Modal::Login(form));
-                                return;
-                            }
+                        let leaving_url = form.active_field == LoginField::Url;
+                        if leaving_url && form.apply_invite_link_if_present() {
+                            spawn_claim_probe(form.url.clone(), tx.clone());
+                            state.modal = Some(Modal::Login(form));
+                            return;
                         }
                         form.next_field();
+                        if leaving_url {
+                            spawn_claim_probe(form.url.clone(), tx.clone());
+                        }
                     }
                     KeyCode::BackTab | KeyCode::Up => form.prev_field(),
                     KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1032,20 +1086,24 @@ fn handle_modal_key(
                     }
                     KeyCode::Enter => {
                         if form.apply_invite_link_if_present() {
+                            spawn_claim_probe(form.url.clone(), tx.clone());
                             state.modal = Some(Modal::Login(form));
                             return;
                         }
-                        match form.mode {
-                            AuthMode::SignIn => {
-                                if form.url.trim().is_empty()
-                                    || form.username.trim().is_empty()
-                                    || form.password.is_empty()
-                                {
-                                    form.error =
-                                        Some("Enter server URL, username, and password.".to_string());
-                                } else {
-                                    form.submitting = true;
-                                    form.error = None;
+                        spawn_claim_probe(form.url.clone(), tx.clone());
+                        if let Some(block) = form.submit_block() {
+                            form.error = Some(block.to_string());
+                        } else {
+                            form.submitting = true;
+                            form.error = None;
+                            let display_name = form.display_name.trim().to_string();
+                            let display_name = if display_name.is_empty() {
+                                None
+                            } else {
+                                Some(display_name)
+                            };
+                            match form.mode {
+                                AuthMode::SignIn => {
                                     spawn_login(
                                         form.url.trim().to_string(),
                                         form.username.trim().to_string(),
@@ -1055,30 +1113,23 @@ fn handle_modal_key(
                                         tx.clone(),
                                     );
                                 }
-                            }
-                            AuthMode::Register => {
-                                if form.url.trim().is_empty()
-                                    || form.invite_code.trim().is_empty()
-                                    || form.username.trim().is_empty()
-                                    || form.password.is_empty()
-                                {
-                                    form.error = Some(
-                                        "Enter server URL, invite code, username, and password."
-                                            .to_string(),
-                                    );
-                                } else {
-                                    form.submitting = true;
-                                    form.error = None;
-                                    let display_name = form.display_name.trim().to_string();
+                                AuthMode::Register => {
                                     spawn_register(
                                         form.url.trim().to_string(),
                                         form.invite_code.trim().to_string(),
                                         form.username.trim().to_string(),
-                                        if display_name.is_empty() {
-                                            None
-                                        } else {
-                                            Some(display_name)
-                                        },
+                                        display_name,
+                                        form.password.clone(),
+                                        cfg_path.clone(),
+                                        cfg.clone(),
+                                        tx.clone(),
+                                    );
+                                }
+                                AuthMode::CreateOwner => {
+                                    spawn_create_owner(
+                                        form.url.trim().to_string(),
+                                        form.username.trim().to_string(),
+                                        display_name,
                                         form.password.clone(),
                                         cfg_path.clone(),
                                         cfg.clone(),
@@ -1126,7 +1177,9 @@ fn handle_modal_key(
                     state.modal = Some(Modal::QuickSwitcher(qs));
                     let items = state.quick_switcher_items();
                     let sel = match &state.modal {
-                        Some(Modal::QuickSwitcher(m)) => m.selected.min(items.len().saturating_sub(1)),
+                        Some(Modal::QuickSwitcher(m)) => {
+                            m.selected.min(items.len().saturating_sub(1))
+                        }
                         _ => 0,
                     };
                     state.modal = None;
@@ -1301,7 +1354,11 @@ fn handle_modal_key(
                                 client.clone(),
                                 p.prompt_id.clone(),
                                 chosen,
-                                if comment.is_empty() { None } else { Some(comment) },
+                                if comment.is_empty() {
+                                    None
+                                } else {
+                                    Some(comment)
+                                },
                                 tx.clone(),
                             );
                         }
@@ -1523,7 +1580,12 @@ fn map_sidebar_row_to_entry(state: &AppState, rel_y: usize) -> Option<usize> {
 }
 
 fn rect_contains(r: ratatui::layout::Rect, col: u16, row: u16) -> bool {
-    r.width > 0 && r.height > 0 && col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
+    r.width > 0
+        && r.height > 0
+        && col >= r.x
+        && col < r.x + r.width
+        && row >= r.y
+        && row < r.y + r.height
 }
 
 fn activate_sidebar_entry(
@@ -1657,9 +1719,10 @@ fn submit_composer(
 fn pick_initial_channel(channels: &[ChannelView], preferred: Option<&str>) -> Option<ChannelId> {
     if let Some(pref) = preferred {
         let clean = pref.trim().trim_start_matches('#');
-        if let Some(found) = channels.iter().find(|c| {
-            c.id.as_str() == clean || channel_display_name(c).eq_ignore_ascii_case(clean)
-        }) {
+        if let Some(found) = channels
+            .iter()
+            .find(|c| c.id.as_str() == clean || channel_display_name(c).eq_ignore_ascii_case(clean))
+        {
             return Some(found.id.clone());
         }
     }
@@ -1960,7 +2023,11 @@ fn spawn_toggle_pin(
         };
         match res {
             Ok(()) => {
-                let label = if pin { "Pinned message" } else { "Unpinned message" };
+                let label = if pin {
+                    "Pinned message"
+                } else {
+                    "Unpinned message"
+                };
                 let _ = tx.send(BackendMsg::Toast(label.to_string(), false));
             }
             Err(err) => {
@@ -2284,6 +2351,71 @@ fn spawn_register(
     });
 }
 
+fn spawn_claim_probe(url: String, tx: mpsc::UnboundedSender<BackendMsg>) {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let Ok(client) = AltingClient::new(&url, None) else {
+            return;
+        };
+        let Ok(health) = client.health().await else {
+            return;
+        };
+        let Some(bootstrapped) = health.get("bootstrapped").and_then(|v| v.as_bool()) else {
+            return;
+        };
+        let _ = tx.send(BackendMsg::ClaimStatus { url, bootstrapped });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_create_owner(
+    url: String,
+    username: String,
+    display_name: Option<String>,
+    password: String,
+    cfg_path: PathBuf,
+    mut cfg: CliConfig,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        let client = match AltingClient::new(&url, None) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = tx.send(BackendMsg::LoginFailed(format_client_error(&err)));
+                return;
+            }
+        };
+        match client
+            .bootstrap_owner(&BootstrapOwnerRequest {
+                username,
+                password,
+                display_name,
+                email: None,
+            })
+            .await
+        {
+            Ok(res) => {
+                cfg.url = Some(url.clone());
+                cfg.username = Some(res.principal.handle.clone());
+                cfg.token = Some(res.token.clone());
+                let _ = save_config(&cfg_path, &cfg);
+                let authed = client.with_token(res.token);
+                let _ = tx.send(BackendMsg::LoggedIn {
+                    client: authed,
+                    server_url: url,
+                    me: res.principal,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::LoginFailed(format_client_error(&err)));
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2421,6 +2553,144 @@ mod tests {
         assert!(!state.is_compact && state.sidebar_visible);
     }
 
+    fn envelope(
+        event_type: &str,
+        actor: &PrincipalId,
+        payload: serde_json::Value,
+    ) -> EventEnvelope {
+        EventEnvelope {
+            seq: 10,
+            event_type: event_type.to_string(),
+            channel_id: None,
+            thread_root_id: None,
+            actor_id: actor.clone(),
+            payload,
+            created_at: 1_796_500_100_000,
+        }
+    }
+
+    #[test]
+    fn live_directory_events_update_the_sidebar() {
+        let mut state = sample_state();
+        let me = state.me.clone().unwrap();
+
+        let bob = PrincipalView {
+            id: PrincipalId::new_human(),
+            kind: PrincipalKind::Human,
+            handle: "bob".to_string(),
+            display_name: "Bob".to_string(),
+            avatar_url: None,
+            bio: String::new(),
+            owner_human_id: None,
+            created_at: 1_796_500_100_000,
+        };
+        state.apply_event(envelope(
+            "principal.created",
+            &me.id,
+            serde_json::to_value(&bob).unwrap(),
+        ));
+
+        let orbit_principal = PrincipalView {
+            id: PrincipalId::new_agent(),
+            kind: PrincipalKind::Agent,
+            handle: "orbit".to_string(),
+            display_name: "Orbit".to_string(),
+            avatar_url: None,
+            bio: "navigator".to_string(),
+            owner_human_id: Some(me.id.clone()),
+            created_at: 1_796_500_100_000,
+        };
+        let orbit = AgentConfigView {
+            principal: orbit_principal,
+            owner_human_id: me.id.clone(),
+            description: "navigator".to_string(),
+            read_scope: AgentReadScope::AllPublic,
+            invoke_policy: AgentInvokePolicy::Everyone,
+            max_auto_turns: 4,
+            is_active: true,
+        };
+        let agent_event = envelope(
+            "agent.created",
+            &me.id,
+            serde_json::to_value(&orbit).unwrap(),
+        );
+        state.apply_event(agent_event.clone());
+        state.apply_event(agent_event);
+
+        let ops = ChannelView {
+            id: ChannelId::new(),
+            kind: ChannelKind::Private,
+            name: Some("ops".to_string()),
+            topic: "Ops".to_string(),
+            description: String::new(),
+            is_archived: false,
+            is_member: true,
+            created_by: me.id.clone(),
+            created_at: 1_796_500_100_000,
+        };
+        state.apply_event(EventEnvelope {
+            seq: 11,
+            event_type: "channel.member_joined".to_string(),
+            channel_id: Some(ops.id.clone()),
+            thread_root_id: None,
+            actor_id: me.id.clone(),
+            payload: serde_json::json!({
+                "channel_id": ops.id,
+                "principal_id": me.id,
+                "channel": ops,
+            }),
+            created_at: 1_796_500_100_000,
+        });
+
+        let dm = ChannelView {
+            id: ChannelId::new(),
+            kind: ChannelKind::Dm,
+            name: Some(format!("@{}", me.handle)),
+            topic: String::new(),
+            description: String::new(),
+            is_archived: false,
+            is_member: true,
+            created_by: bob.id.clone(),
+            created_at: 1_796_500_100_000,
+        };
+        state.apply_event(envelope(
+            "channel.created",
+            &bob.id,
+            serde_json::to_value(&dm).unwrap(),
+        ));
+
+        let labels: Vec<String> = state
+            .sidebar_entries()
+            .into_iter()
+            .map(|e| e.label())
+            .collect();
+        assert!(
+            labels.iter().any(|label| label == "@bob"),
+            "registered human missing from sidebar: {labels:?}"
+        );
+        assert_eq!(
+            labels.iter().filter(|label| *label == "@orbit").count(),
+            1,
+            "new bot missing or duplicated: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|label| label == "ops"),
+            "invited channel missing from sidebar: {labels:?}"
+        );
+        assert!(
+            !labels
+                .iter()
+                .any(|label| label == &format!("@{}", me.handle)),
+            "DM named for the viewer must show the other person: {labels:?}"
+        );
+        let dm_entry = state
+            .sidebar_entries()
+            .into_iter()
+            .find(|entry| entry.label() == "@bob" && entry.channel_id().is_some())
+            .expect("DM with bob");
+        assert_eq!(dm_entry.channel_id(), Some(&dm.id));
+    }
+
     #[test]
     fn composer_mention_detection_and_completion() {
         let mut state = sample_state();
@@ -2525,5 +2795,61 @@ mod tests {
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let failed = buffer_text(&term);
         assert!(failed.contains("workspace invites"));
+    }
+
+    #[test]
+    fn create_owner_requires_matching_passwords() {
+        let mut form = LoginModal::new("http://127.0.0.1:8080".into(), Some("dev".into()));
+        form.set_mode(AuthMode::CreateOwner);
+        form.password = "secret".into();
+        form.confirm_password = "other".into();
+        assert_eq!(form.submit_block(), Some("Passwords do not match."));
+        form.confirm_password = "secret".into();
+        assert_eq!(form.submit_block(), None);
+        assert!(form.fields().contains(&LoginField::ConfirmPassword));
+    }
+
+    #[test]
+    fn unclaimed_sign_in_failure_names_the_missing_owner() {
+        let mut form = LoginModal::new("http://127.0.0.1:8080".into(), None);
+        form.server_bootstrapped = Some(false);
+        assert_eq!(
+            form.sign_in_failure_message("invalid username or password"),
+            "This server has no owner yet."
+        );
+        form.server_bootstrapped = Some(true);
+        assert_eq!(
+            form.sign_in_failure_message("invalid username or password"),
+            "invalid username or password"
+        );
+        form.mode = AuthMode::CreateOwner;
+        form.server_bootstrapped = Some(false);
+        assert_eq!(
+            form.sign_in_failure_message("workspace already bootstrapped"),
+            "workspace already bootstrapped"
+        );
+    }
+
+    #[test]
+    fn tui_renders_create_owner_and_unclaimed_sign_in() {
+        let mut state = sample_state();
+        let mut form = LoginModal::new("http://127.0.0.1:8080".into(), Some("dev".into()));
+        form.server_bootstrapped = Some(false);
+        state.modal = Some(Modal::Login(form.clone()));
+        let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let sign_in = buffer_text(&term);
+        assert!(sign_in.contains("Create owner"));
+        assert!(sign_in.contains("This server has no owner yet."));
+
+        form.set_mode(AuthMode::CreateOwner);
+        form.password = "secret".into();
+        form.confirm_password = "secret".into();
+        state.modal = Some(Modal::Login(form));
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let create = buffer_text(&term);
+        assert!(create.contains("Create owner"));
+        assert!(create.contains("••••••"));
+        assert!(create.contains("Enter create owner"));
     }
 }
