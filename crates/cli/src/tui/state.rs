@@ -212,10 +212,20 @@ impl ComposerState {
     }
 }
 
+pub const NO_OWNER_ERROR: &str = "this server has no owner yet; create one";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthMode {
     SignIn,
     Register,
+    CreateOwner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerClaim {
+    Unknown,
+    Unclaimed,
+    Claimed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,16 +235,19 @@ pub enum LoginField {
     Username,
     DisplayName,
     Password,
+    PasswordConfirm,
 }
 
 #[derive(Debug, Clone)]
 pub struct LoginModal {
     pub mode: AuthMode,
+    pub server_claim: ServerClaim,
     pub url: String,
     pub invite_code: String,
     pub username: String,
     pub display_name: String,
     pub password: String,
+    pub password_confirm: String,
     pub active_field: LoginField,
     pub submitting: bool,
     pub error: Option<String>,
@@ -251,11 +264,13 @@ impl LoginModal {
         };
         Self {
             mode: AuthMode::SignIn,
+            server_claim: ServerClaim::Unknown,
             url: default_url,
             invite_code: String::new(),
             username: default_user.unwrap_or_default(),
             display_name: String::new(),
             password: String::new(),
+            password_confirm: String::new(),
             active_field,
             submitting: false,
             error: None,
@@ -272,11 +287,13 @@ impl LoginModal {
         };
         Self {
             mode: AuthMode::Register,
+            server_claim: ServerClaim::Unknown,
             url: server_url,
             invite_code,
             username: String::new(),
             display_name: String::new(),
             password: String::new(),
+            password_confirm: String::new(),
             active_field,
             submitting: false,
             error: None,
@@ -284,24 +301,55 @@ impl LoginModal {
     }
 
     pub fn set_mode(&mut self, mode: AuthMode) {
+        if mode == AuthMode::CreateOwner && self.server_claim != ServerClaim::Unclaimed {
+            return;
+        }
         if self.mode == mode {
             return;
         }
         self.mode = mode;
         self.error = None;
-        if mode == AuthMode::SignIn
-            && matches!(self.active_field, LoginField::InviteCode | LoginField::DisplayName)
-        {
+        if !self.fields().contains(&self.active_field) {
             self.active_field = LoginField::Username;
-        } else if mode == AuthMode::Register && self.invite_code.trim().is_empty() {
+        }
+        if mode == AuthMode::Register && self.invite_code.trim().is_empty() {
             self.active_field = LoginField::InviteCode;
         }
     }
 
-    pub fn toggle_mode(&mut self) {
-        match self.mode {
-            AuthMode::SignIn => self.set_mode(AuthMode::Register),
-            AuthMode::Register => self.set_mode(AuthMode::SignIn),
+    pub fn cycle_mode(&mut self, forward: bool) {
+        let modes: &[AuthMode] = if self.server_claim == ServerClaim::Unclaimed {
+            &[AuthMode::SignIn, AuthMode::Register, AuthMode::CreateOwner]
+        } else {
+            &[AuthMode::SignIn, AuthMode::Register]
+        };
+        let idx = modes
+            .iter()
+            .position(|mode| *mode == self.mode)
+            .unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % modes.len()
+        } else {
+            (idx + modes.len() - 1) % modes.len()
+        };
+        self.set_mode(modes[next]);
+    }
+
+    /// `None` leaves the current claim alone so a failed health read does not hide Create owner.
+    pub fn apply_claim(&mut self, bootstrapped: Option<bool>) {
+        let claim = match bootstrapped {
+            Some(false) => ServerClaim::Unclaimed,
+            Some(true) => ServerClaim::Claimed,
+            None => return,
+        };
+        self.server_claim = claim;
+        if claim == ServerClaim::Unclaimed && self.mode == AuthMode::SignIn && !self.submitting {
+            self.set_mode(AuthMode::CreateOwner);
+        } else if claim == ServerClaim::Claimed && self.mode == AuthMode::CreateOwner {
+            self.mode = AuthMode::SignIn;
+            if !self.fields().contains(&self.active_field) {
+                self.active_field = LoginField::Username;
+            }
         }
     }
 
@@ -333,6 +381,13 @@ impl LoginModal {
                 LoginField::DisplayName,
                 LoginField::Password,
             ],
+            AuthMode::CreateOwner => &[
+                LoginField::Url,
+                LoginField::Username,
+                LoginField::DisplayName,
+                LoginField::Password,
+                LoginField::PasswordConfirm,
+            ],
         }
     }
 
@@ -361,6 +416,7 @@ impl LoginModal {
             LoginField::Username => &mut self.username,
             LoginField::DisplayName => &mut self.display_name,
             LoginField::Password => &mut self.password,
+            LoginField::PasswordConfirm => &mut self.password_confirm,
         }
     }
 }
