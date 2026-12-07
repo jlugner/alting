@@ -35,6 +35,7 @@ use state::{
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
@@ -121,9 +122,19 @@ enum BackendMsg {
     },
 }
 
+/// Whether this process pushed kitty keyboard flags that are still active. Shared (not a
+/// guard field) because the panic hook must pop them before leaving the alternate screen:
+/// the kitty protocol keeps one flag stack per screen.
+static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
+
+fn pop_keyboard_enhancement() {
+    if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
+}
+
 struct TerminalGuard {
     mouse_enabled: bool,
-    keyboard_enhanced: bool,
     restore_screen: bool,
 }
 
@@ -136,17 +147,19 @@ impl TerminalGuard {
             execute!(stdout, EnableMouseCapture)?;
         }
         // Lets kitty-protocol terminals report Option/Shift+Enter as CSI 13;3u / 13;2u
-        // instead of a bare CR.
-        let keyboard_enhanced = matches!(supports_keyboard_enhancement(), Ok(true));
-        if keyboard_enhanced {
+        // instead of a bare CR. Alternate keys keep Alt+Shift text shifted.
+        if matches!(supports_keyboard_enhancement(), Ok(true)) {
             execute!(
                 stdout,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+                )
             )?;
+            KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
         }
         Ok(Self {
             mouse_enabled: enable_mouse,
-            keyboard_enhanced,
             restore_screen: true,
         })
     }
@@ -158,9 +171,7 @@ impl TerminalGuard {
         if self.mouse_enabled {
             let _ = execute!(stdout, DisableMouseCapture);
         }
-        if self.keyboard_enhanced {
-            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-        }
+        pop_keyboard_enhancement();
         let _ = execute!(stdout, DisableBracketedPaste);
     }
 }
@@ -175,9 +186,7 @@ impl Drop for TerminalGuard {
         if self.mouse_enabled {
             let _ = execute!(stdout, DisableMouseCapture);
         }
-        if self.keyboard_enhanced {
-            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-        }
+        pop_keyboard_enhancement();
         let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
     }
 }
@@ -193,6 +202,7 @@ pub async fn run_tui(
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
+        pop_keyboard_enhancement();
         let _ = execute!(
             io::stdout(),
             DisableMouseCapture,
