@@ -1059,6 +1059,14 @@ public final class WorkspaceStore: Identifiable {
     }
 
     fileprivate func handleChannelCreatedOrUpdated(_ channel: FfiChannel) {
+        var channel = channel
+        if channel.kind == .dm, channel.createdBy != server.principalId {
+            let peer = principalsById[channel.createdBy]
+                ?? agents.first(where: { $0.principal.id == channel.createdBy })?.principal
+            if let peer {
+                channel.name = "@\(peer.handle)"
+            }
+        }
         upsertChannel(channel)
         if selectedChannelId == nil {
             selectedChannelId = channel.id

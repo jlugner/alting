@@ -32,6 +32,34 @@ use rand::RngCore;
 use serde_json::json;
 use sqlx::Row;
 
+fn member_joined_payload(
+    channel_id: &ChannelId,
+    principal_id: &PrincipalId,
+    channel: &ChannelView,
+) -> serde_json::Value {
+    json!({
+        "channel_id": channel_id,
+        "principal_id": principal_id,
+        "channel": channel,
+    })
+}
+
+async fn load_channel_view_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    channel_id: &ChannelId,
+) -> Result<ChannelView, AppError> {
+    let row = sqlx::query(
+        "SELECT id, kind, name, topic, description, is_archived, created_by, created_at,
+                1 AS is_member
+         FROM channels
+         WHERE id = ?",
+    )
+    .bind(channel_id.as_str())
+    .fetch_one(&mut **tx)
+    .await?;
+    channel_view_from_row(&row)
+}
+
 fn normalize_handle(raw: &str) -> Result<String, AppError> {
     let trimmed = raw.trim().trim_start_matches('@').to_ascii_lowercase();
     if trimmed.is_empty() || trimmed.len() > 32 {
@@ -386,7 +414,20 @@ pub async fn register(
 
     let token = issue_token(&mut *tx, &user_id, "register", &scopes).await?;
     let principal = load_principal_view(&mut *tx, &user_id).await?;
+    let principal_event = append_event(
+        &mut tx,
+        "principal.created",
+        None,
+        None,
+        &user_id,
+        serde_json::to_value(&principal).map_err(|e| {
+            AppError::Internal(format!("serialize principal event: {e}"))
+        })?,
+        now,
+    )
+    .await?;
     tx.commit().await?;
+    state.hub.publish_event(principal_event);
 
     Ok(Json(AuthResponse {
         principal,
@@ -840,7 +881,32 @@ pub async fn create_agent(
     .await?;
 
     let agent = agent_config_view_from_row(&row)?;
+    let principal_event = append_event(
+        &mut tx,
+        "principal.created",
+        None,
+        None,
+        &auth.principal_id,
+        serde_json::to_value(&agent.principal).map_err(|e| {
+            AppError::Internal(format!("serialize principal event: {e}"))
+        })?,
+        now,
+    )
+    .await?;
+    let agent_event = append_event(
+        &mut tx,
+        "agent.created",
+        None,
+        None,
+        &auth.principal_id,
+        serde_json::to_value(&agent)
+            .map_err(|e| AppError::Internal(format!("serialize agent event: {e}")))?,
+        now,
+    )
+    .await?;
     tx.commit().await?;
+    state.hub.publish_event(principal_event);
+    state.hub.publish_event(agent_event);
 
     Ok(Json(CreateAgentResponse {
         agent,
@@ -936,31 +1002,17 @@ pub async fn join_channel(
     .execute(&mut *tx)
     .await?;
 
+    let channel = load_channel_view_tx(&mut tx, &channel_id).await?;
     let event = append_event(
         &mut tx,
         "channel.member_joined",
         Some(&channel_id),
         None,
         &auth.principal_id,
-        json!({
-            "channel_id": channel_id,
-            "principal_id": auth.principal_id,
-        }),
+        member_joined_payload(&channel_id, &auth.principal_id, &channel),
         now,
     )
     .await?;
-
-    let updated_row = sqlx::query(
-        "SELECT
-            c.id, c.kind, c.name, c.topic, c.description, c.is_archived, c.created_by, c.created_at,
-            1 AS is_member
-         FROM channels c
-         WHERE c.id = ?",
-    )
-    .bind(channel_id.as_str())
-    .fetch_one(&mut *tx)
-    .await?;
-    let channel = channel_view_from_row(&updated_row)?;
 
     tx.commit().await?;
     state.hub.publish_event(event);
@@ -1012,16 +1064,14 @@ pub async fn invite_member_to_channel(
     .execute(&mut *tx)
     .await?;
 
+    let channel = load_channel_view_tx(&mut tx, &channel_id).await?;
     let event = append_event(
         &mut tx,
         "channel.member_joined",
         Some(&channel_id),
         None,
         &auth.principal_id,
-        json!({
-            "channel_id": channel_id,
-            "principal_id": req.principal_id,
-        }),
+        member_joined_payload(&channel_id, &req.principal_id, &channel),
         now,
     )
     .await?;

@@ -350,11 +350,7 @@ fn handle_backend_msg(
         }
         BackendMsg::ChannelOpened(ch) => {
             let ch_id = ch.id.clone();
-            if let Some(existing) = state.channels.iter_mut().find(|c| c.id == ch.id) {
-                *existing = ch;
-            } else {
-                state.channels.push(ch);
-            }
+            state.upsert_channel(ch);
             if matches!(state.modal, Some(Modal::CreateChannel(_))) {
                 state.modal = None;
             }
