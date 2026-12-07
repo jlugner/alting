@@ -7,6 +7,7 @@ use crate::tui::state::{
 use alting_protocol::{
     ChannelKind, ChecklistStatus, MessageBlock, MessageView, PrincipalKind, TraceStatus,
 };
+use crate::self_update::{self, UpdatePhase};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -465,14 +466,29 @@ fn draw_channel_header(frame: &mut Frame, state: &AppState, area: Rect) {
 
 fn draw_timeline(frame: &mut Frame, state: &AppState, area: Rect) {
     if state.messages.is_empty() {
-        let empty = Paragraph::new(vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "  No messages yet. Start typing to say hello.",
+        let logo_block = self_update::LOGO.len() as u16 + 2;
+        let show_logo = self_update::logo_fits(state.terminal_width, state.terminal_height)
+            && area.width as usize >= self_update::logo_width()
+            && area.height >= logo_block;
+        if show_logo {
+            let mut lines = logo_lines(0, false, area.width);
+            lines.push(Line::from(""));
+            lines.push(centered_line(
+                "No messages yet. Start typing to say hello.".to_string(),
+                area.width,
                 Style::default().fg(FG_MUTED),
-            )),
-        ]);
-        frame.render_widget(empty, area);
+            ));
+            frame.render_widget(Paragraph::new(lines), area);
+        } else {
+            let empty = Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  No messages yet. Start typing to say hello.",
+                    Style::default().fg(FG_MUTED),
+                )),
+            ]);
+            frame.render_widget(empty, area);
+        }
         return;
     }
 
@@ -1119,11 +1135,16 @@ fn draw_footer(frame: &mut Frame, state: &AppState, area: Rect) {
 fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
     match modal {
         Modal::Login(form) => {
-            let modal_w = 72u16.min(area.width.saturating_sub(4)).max(36);
-            let modal_h = match form.mode {
+            let base_h = match form.mode {
                 AuthMode::SignIn => 15,
                 AuthMode::CreateOwner | AuthMode::Register => 19,
             };
+            let logo_rows = self_update::LOGO.len() as u16;
+            let show_logo = self_update::logo_fits(area.width, area.height)
+                && area.height.saturating_sub(2) >= base_h + logo_rows;
+            let logo_rows = if show_logo { logo_rows } else { 0 };
+            let modal_w = 72u16.min(area.width.saturating_sub(4)).max(36);
+            let modal_h = base_h + logo_rows;
             let rect = centered_rect(modal_w, modal_h, area);
             frame.render_widget(Clear, rect);
             let title = match form.mode {
@@ -1142,15 +1163,28 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             let inner = block.inner(rect);
             frame.render_widget(block, rect);
 
+            let mut constraints = Vec::new();
+            if show_logo {
+                constraints.push(Constraint::Length(logo_rows));
+            }
+            constraints.extend([
+                Constraint::Length(2),
+                Constraint::Min(5),
+                Constraint::Length(3),
+                Constraint::Length(1),
+            ]);
             let sections = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(2), // mode tabs
-                    Constraint::Min(5),    // fields
-                    Constraint::Length(3), // status / error
-                    Constraint::Length(1), // pinned footer hint
-                ])
+                .constraints(constraints)
                 .split(inner);
+            let mut section = 0;
+            if show_logo {
+                frame.render_widget(
+                    Paragraph::new(logo_lines(0, false, sections[section].width)),
+                    sections[section],
+                );
+                section += 1;
+            }
 
             let tab = |label: &str, mode: AuthMode| {
                 let active = form.mode == mode;
@@ -1172,10 +1206,11 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 tab("Create owner", AuthMode::CreateOwner),
                 tab("Invite", AuthMode::Register),
             ]);
-            frame.render_widget(Paragraph::new(tabs), sections[0]);
+            frame.render_widget(Paragraph::new(tabs), sections[section]);
+            section += 1;
 
             // Fields — keep values cleanly clipped to single line with tail visible when active
-            let value_max = sections[1].width.saturating_sub(14) as usize;
+            let value_max = sections[section].width.saturating_sub(14) as usize;
             let fit_val = |val: &str, active: bool| -> String {
                 let chars: Vec<char> = val.chars().collect();
                 if value_max == 0 || chars.len() <= value_max {
@@ -1261,7 +1296,8 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                     form.active_field == LoginField::ConfirmPassword,
                 ));
             }
-            frame.render_widget(Paragraph::new(field_lines), sections[1]);
+            frame.render_widget(Paragraph::new(field_lines), sections[section]);
+            section += 1;
 
             if form.submitting {
                 let busy = match form.mode {
@@ -1271,7 +1307,7 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 };
                 frame.render_widget(
                     Paragraph::new(Span::styled(busy, Style::default().fg(ACCENT))),
-                    sections[2],
+                    sections[section],
                 );
             } else if let Some(ref err) = form.error {
                 frame.render_widget(
@@ -1280,7 +1316,7 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                         Style::default().fg(ERR_COLOR),
                     ))
                     .wrap(Wrap { trim: true }),
-                    sections[2],
+                    sections[section],
                 );
             } else if form.mode == AuthMode::SignIn && form.server_bootstrapped == Some(false) {
                 frame.render_widget(
@@ -1289,7 +1325,7 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                         Style::default().fg(WARN_COLOR),
                     ))
                     .wrap(Wrap { trim: true }),
-                    sections[2],
+                    sections[section],
                 );
             }
 
@@ -1303,7 +1339,7 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                     format!(" Tab next  ·  ←/→ mode  ·  Enter {action}  ·  Esc quit"),
                     Style::default().fg(FG_MUTED),
                 )),
-                sections[3],
+                sections[section + 1],
             );
         }
         Modal::QuickSwitcher(qs) => {
@@ -1495,6 +1531,7 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             }
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         }
+        Modal::Update => draw_update_modal(frame, state, area),
         Modal::Help => {
             let rect = centered_rect(62, 26, area);
             frame.render_widget(Clear, rect);
@@ -1525,7 +1562,7 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 ("  c", "Create new channel"),
                 ("  b", "Add a bot"),
                 ("  n", "Invite a human"),
-                ("  U", "Update & restart alting"),
+                ("  U", "Update alting"),
                 ("", ""),
                 ("  Esc / ?", "Close help"),
             ];
@@ -1775,7 +1812,7 @@ fn draw_invite_modal(frame: &mut Frame, modal: &InviteModal, area: Rect) {
                     )),
                     Line::from(""),
                     Line::from(Span::styled(
-                        " Enter or Esc closes this.",
+                        " c copy  ·  Enter or Esc close",
                         Style::default().fg(FG_MUTED),
                     )),
                 ])
@@ -1804,6 +1841,141 @@ fn draw_invite_modal(frame: &mut Frame, modal: &InviteModal, area: Rect) {
             );
         }
     }
+}
+
+fn draw_update_modal(frame: &mut Frame, state: &AppState, area: Rect) {
+    let session = state.update.as_ref();
+    let failed = matches!(session.map(|item| &item.phase), Some(UpdatePhase::Failed { .. }));
+    let show_logo = self_update::logo_fits(area.width, area.height);
+    let logo_rows = if show_logo {
+        self_update::LOGO.len() as u16
+    } else {
+        0
+    };
+    let tail_rows = if failed { 8 } else { 0 };
+    let modal_h = logo_rows + 8 + tail_rows;
+    let rect = centered_rect(56, modal_h, area);
+    let inner = open_modal(frame, rect, " Update ");
+    let frame_tick = session.map(|item| item.frame).unwrap_or(0);
+    let width = inner.width;
+    let mut lines = Vec::new();
+    if show_logo {
+        let shimmer = matches!(
+            session.map(|item| &item.phase),
+            Some(UpdatePhase::Running { .. } | UpdatePhase::Succeeded { .. })
+        );
+        lines.extend(logo_lines(frame_tick, shimmer, width));
+        lines.push(Line::from(""));
+    }
+    match session.map(|item| &item.phase) {
+        Some(UpdatePhase::Running { step }) => {
+            lines.push(centered_line(
+                format!("{}  Updating", self_update::spinner_frame(frame_tick)),
+                width,
+                Style::default().fg(ACCENT),
+            ));
+            lines.push(centered_line(
+                self_update::indeterminate_bar(frame_tick, 18),
+                width,
+                Style::default().fg(amber()),
+            ));
+            lines.push(centered_line(
+                step.clone(),
+                width,
+                Style::default().fg(FG_MUTED),
+            ));
+        }
+        Some(UpdatePhase::Succeeded { version, .. }) => {
+            lines.push(centered_line(
+                self_update::reloading_message(version.as_deref()),
+                width,
+                Style::default().fg(OK_COLOR),
+            ));
+        }
+        Some(UpdatePhase::Failed { message, tail }) => {
+            lines.push(centered_line(
+                message.clone(),
+                width,
+                Style::default().fg(ERR_COLOR),
+            ));
+            for line in tail {
+                lines.push(Line::from(Span::styled(
+                    format!(" {line}"),
+                    Style::default().fg(FG_MUTED),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(centered_line(
+                "Esc close".to_string(),
+                width,
+                Style::default().fg(FG_MUTED),
+            ));
+        }
+        None => {
+            lines.push(centered_line(
+                "Update failed to start".to_string(),
+                width,
+                Style::default().fg(ERR_COLOR),
+            ));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn logo_lines(frame: u16, shimmer: bool, width: u16) -> Vec<Line<'static>> {
+    let pad = (width as usize).saturating_sub(self_update::logo_width()) / 2;
+    let prefix = " ".repeat(pad);
+    self_update::LOGO
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let color = if shimmer {
+                gold_shade(index, frame)
+            } else {
+                amber()
+            };
+            Line::from(vec![
+                Span::raw(prefix.clone()),
+                Span::styled((*text).to_string(), Style::default().fg(color)),
+            ])
+        })
+        .collect()
+}
+
+fn centered_line(text: String, width: u16, style: Style) -> Line<'static> {
+    let pad = (width as usize).saturating_sub(text.width()) / 2;
+    Line::from(Span::styled(
+        format!("{}{text}", " ".repeat(pad)),
+        style,
+    ))
+}
+
+fn amber() -> Color {
+    if self_update::supports_truecolor(std::env::var("COLORTERM").ok().as_deref()) {
+        let (red, green, blue) = self_update::AMBER;
+        Color::Rgb(red, green, blue)
+    } else {
+        Color::Yellow
+    }
+}
+
+fn gold_shade(line: usize, frame: u16) -> Color {
+    let slot = (line + (frame as usize / 2)) % 4;
+    if !self_update::supports_truecolor(std::env::var("COLORTERM").ok().as_deref()) {
+        return if slot % 2 == 0 {
+            Color::Yellow
+        } else {
+            Color::LightYellow
+        };
+    }
+    const SHADES: [(u8, u8, u8); 4] = [
+        (184, 124, 48),
+        (232, 170, 80),
+        (255, 214, 140),
+        (210, 148, 62),
+    ];
+    let (red, green, blue) = SHADES[slot];
+    Color::Rgb(red, green, blue)
 }
 
 fn open_modal(frame: &mut Frame, rect: Rect, title: &str) -> Rect {

@@ -762,6 +762,7 @@ pub enum Modal {
     Invite(InviteModal),
     PromptResolve(PromptResolveModal),
     Help,
+    Update,
 }
 
 #[derive(Debug, Clone)]
@@ -810,7 +811,7 @@ pub struct AppState {
     pub status_toast: Option<(String, bool, Instant)>,
     pub modal: Option<Modal>,
     pub should_quit: bool,
-    pub request_update: bool,
+    pub update: Option<crate::self_update::UpdateSession>,
     pub available_update: Option<String>,
 
     /// Layout rects recorded during render for mouse hit testing.
@@ -859,7 +860,7 @@ impl AppState {
             status_toast: None,
             modal: None,
             should_quit: false,
-            request_update: false,
+            update: None,
             available_update: None,
             sidebar_rect: ratatui::layout::Rect::default(),
             timeline_rect: ratatui::layout::Rect::default(),
