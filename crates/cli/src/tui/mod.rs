@@ -2618,6 +2618,7 @@ mod tests {
         PrincipalKind, ReactionGroup,
     };
     use ratatui::backend::TestBackend;
+    use unicode_width::UnicodeWidthStr;
 
     fn sample_state() -> AppState {
         let mut state = AppState::new("https://alting.example.com".to_string());
@@ -2953,13 +2954,49 @@ mod tests {
 
         state.available_update = Some("v0.1.9".to_string());
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
-        assert!(buffer_text(&term).contains("update v0.1.9 available, press U"));
+        let with_update = buffer_text(&term);
+        assert!(with_update.contains("Enter send"));
+        assert!(with_update.contains("update v0.1.9 available, press U"));
 
         state.set_toast("Signed in", false);
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let toast = buffer_text(&term);
         assert!(toast.contains("Signed in"));
         assert!(!toast.contains("available, press U"));
+    }
+
+    #[test]
+    fn update_footer_keeps_the_notice_and_truncates_hints_first() {
+        let hints = " INSERT  ·  Enter send  ·  Esc navigate  ·  Ctrl+K jump";
+        let wide = ui::layout_update_footer(hints, "v0.1.9", 100);
+        assert_eq!(wide.hints, hints);
+        assert_eq!(wide.notice, "update v0.1.9 available, press U");
+        assert_eq!(
+            wide.hints.width() + wide.gap.width() + wide.notice.width(),
+            100
+        );
+
+        let medium = ui::layout_update_footer(hints, "v0.1.9", 40);
+        assert!(medium.hints.starts_with(" I"));
+        assert!(medium.hints.width() < hints.width());
+        assert_eq!(medium.notice, "update v0.1.9 available, press U");
+        assert_eq!(
+            medium.hints.width() + medium.gap.width() + medium.notice.width(),
+            40
+        );
+
+        let narrow = ui::layout_update_footer(hints, "v0.1.9", 24);
+        assert_eq!(narrow.notice, "U: update v0.1.9");
+        assert!(narrow.hints.width() < hints.width());
+        assert_eq!(
+            narrow.hints.width() + narrow.gap.width() + narrow.notice.width(),
+            24
+        );
+
+        let tight = ui::layout_update_footer(hints, "v0.1.9", 8);
+        assert_eq!(tight.hints, "");
+        assert_eq!(tight.notice, "U: upda…");
+        assert_eq!(tight.notice.width(), 8);
     }
 
     #[test]
