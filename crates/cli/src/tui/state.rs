@@ -246,7 +246,6 @@ pub struct LoginModal {
     pub display_name: String,
     pub password: String,
     pub confirm_password: String,
-    /// `None` until a bootstrap probe for the current URL returns.
     pub bootstrapped: Option<bool>,
     pub active_field: LoginField,
     pub submitting: bool,
@@ -334,7 +333,6 @@ impl LoginModal {
         self.set_mode(modes[next]);
     }
 
-    /// Local create-owner checks. A password mismatch is reported before any server is required.
     pub fn create_owner_local_error(&self) -> Option<String> {
         if self.password != self.confirm_password {
             return Some("passwords do not match".to_string());

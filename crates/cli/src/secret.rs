@@ -2,7 +2,6 @@ use clap::Args;
 use std::fmt;
 use std::io;
 
-/// Where a password comes from. Argument and stdin never ask the caller to confirm.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretSource {
     Argument(String),
@@ -10,7 +9,6 @@ pub enum SecretSource {
     Prompt { confirm: bool },
 }
 
-/// Shared flags for `bootstrap`, `login`, and `register`.
 #[derive(Debug, Clone, Args)]
 pub struct PasswordArgs {
     /// Password. Appears in shell history. Omit it to prompt on the TTY with no echo, or pass `--password-stdin`.
@@ -54,8 +52,6 @@ fn read_stdin_line() -> io::Result<String> {
     Ok(line)
 }
 
-/// Resolve a password without opening a TTY. `read_stdin` returns one line.
-/// `prompt` is called once per masked prompt, including the confirm prompt.
 pub fn resolve_secret<R, P>(
     source: SecretSource,
     read_stdin: R,
@@ -103,16 +99,12 @@ fn classify_prompt_error(err: io::Error) -> SecretError {
     }
 }
 
+const ENXIO: i32 = 6;
+const ENODEV: i32 = 19;
+const ENOTTY: i32 = 25;
+
 fn missing_terminal(err: &io::Error) -> bool {
-    // Linux/macOS: ENXIO 6, ENODEV 19, ENOTTY 25. rpassword also says tty/terminal.
-    matches!(
-        err.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::Unsupported
-    ) || matches!(err.raw_os_error(), Some(6 | 19 | 25))
-        || {
-            let message = err.to_string().to_ascii_lowercase();
-            message.contains("tty") || message.contains("terminal")
-        }
+    matches!(err.raw_os_error(), Some(ENXIO | ENODEV | ENOTTY))
 }
 
 impl fmt::Display for SecretError {
@@ -258,7 +250,7 @@ mod tests {
         let err = resolve_secret(
             SecretSource::Prompt { confirm: true },
             || panic!("stdin"),
-            |_| Err(io::Error::new(io::ErrorKind::NotFound, "No such device")),
+            |_| Err(io::Error::from_raw_os_error(ENXIO)),
         )
         .unwrap_err();
         let rendered = err.to_string();

@@ -1165,7 +1165,6 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             ]);
             frame.render_widget(Paragraph::new(tabs), sections[0]);
 
-            // Fields — keep values cleanly clipped to single line with tail visible when active
             let label_width = 16usize;
             let value_max = sections[1].width.saturating_sub(label_width as u16 + 3) as usize;
             let fit_val = |val: &str, active: bool| -> String {
@@ -1261,7 +1260,6 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             }
             frame.render_widget(Paragraph::new(field_lines), sections[1]);
 
-            // Status / Error area
             if form.submitting {
                 let busy = match form.mode {
                     AuthMode::Register => " Creating account & signing in…",
@@ -1292,7 +1290,6 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 );
             }
 
-            // Pinned bottom keybind bar
             let action = match form.mode {
                 AuthMode::SignIn => "sign in",
                 AuthMode::CreateOwner => "create owner",
