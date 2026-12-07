@@ -178,7 +178,15 @@ struct ServerOnboardingSheet: View {
                 }
                 dismiss()
             } catch {
-                errorMessage = AltingFormatters.errorMessage(error)
+                let loginError = AltingFormatters.errorMessage(error)
+                if mode == .signIn {
+                    errorMessage = await ServerClaim.signInFailureMessage(
+                        serverUrl: cleanUrl,
+                        loginError: loginError
+                    )
+                } else {
+                    errorMessage = loginError
+                }
             }
             isSubmitting = false
         }
