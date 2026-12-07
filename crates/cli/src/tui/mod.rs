@@ -14,11 +14,14 @@ use clap::Args;
 use crossterm::{
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, EventStream, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
-        MouseEventKind,
+        Event, EventStream, KeyCode, KeyEvent, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+        MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{
+        disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, EnterAlternateScreen,
+        LeaveAlternateScreen,
+    },
 };
 use futures_util::StreamExt;
 use ratatui::{backend::CrosstermBackend, Terminal};
@@ -32,6 +35,7 @@ use state::{
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
@@ -118,6 +122,17 @@ enum BackendMsg {
     },
 }
 
+/// Whether this process pushed kitty keyboard flags that are still active. Shared (not a
+/// guard field) because the panic hook must pop them before leaving the alternate screen:
+/// the kitty protocol keeps one flag stack per screen.
+static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
+
+fn pop_keyboard_enhancement() {
+    if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
+}
+
 struct TerminalGuard {
     mouse_enabled: bool,
     restore_screen: bool,
@@ -130,6 +145,18 @@ impl TerminalGuard {
         execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
         if enable_mouse {
             execute!(stdout, EnableMouseCapture)?;
+        }
+        // Lets kitty-protocol terminals report Option/Shift+Enter as CSI 13;3u / 13;2u
+        // instead of a bare CR. Alternate keys keep Alt+Shift text shifted.
+        if matches!(supports_keyboard_enhancement(), Ok(true)) {
+            execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+                )
+            )?;
+            KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
         }
         Ok(Self {
             mouse_enabled: enable_mouse,
@@ -144,6 +171,7 @@ impl TerminalGuard {
         if self.mouse_enabled {
             let _ = execute!(stdout, DisableMouseCapture);
         }
+        pop_keyboard_enhancement();
         let _ = execute!(stdout, DisableBracketedPaste);
     }
 }
@@ -158,6 +186,7 @@ impl Drop for TerminalGuard {
         if self.mouse_enabled {
             let _ = execute!(stdout, DisableMouseCapture);
         }
+        pop_keyboard_enhancement();
         let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
     }
 }
@@ -173,6 +202,7 @@ pub async fn run_tui(
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
+        pop_keyboard_enhancement();
         let _ = execute!(
             io::stdout(),
             DisableMouseCapture,
@@ -3095,6 +3125,28 @@ mod tests {
         assert_eq!(state.composer.text, "hello @agy ");
     }
 
+    #[tokio::test]
+    async fn composer_enter_with_alt_or_shift_inserts_newline_and_plain_enter_sends() {
+        let mut state = sample_state();
+        state.focus = FocusPane::Composer;
+        let client = AltingClient::new("http://127.0.0.1:9", None).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel::<BackendMsg>();
+        state.composer.set_text("a");
+        for (modifiers, expected) in [
+            (KeyModifiers::ALT, "a\n"),     // ESC CR, or CSI 13;3u
+            (KeyModifiers::SHIFT, "a\n\n"), // CSI 13;2u
+            (KeyModifiers::NONE, ""),       // bare CR: sent, composer cleared
+        ] {
+            handle_composer_key(
+                KeyEvent::new(KeyCode::Enter, modifiers),
+                &mut state,
+                &client,
+                &tx,
+            );
+            assert_eq!(state.composer.text, expected, "{modifiers:?}");
+        }
+    }
+
     #[test]
     fn tui_renders_help_and_quick_switcher_modals() {
         let mut state = sample_state();
@@ -3106,6 +3158,8 @@ mod tests {
         assert!(help.contains("ctrl+u / U"));
         assert!(help.contains("Add a bot"));
         assert!(help.contains("Invite a human"));
+        assert!(help.contains("New line"));
+        assert!(help.contains("Esc / ?"));
 
         state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal {
             query: "gen".to_string(),
@@ -3148,6 +3202,7 @@ mod tests {
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let current = buffer_text(&term);
         assert!(!current.contains("ctrl+u: update"));
+        assert!(current.contains("Alt+Enter newline"));
 
         state.available_update = Some("v0.1.9".to_string());
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
