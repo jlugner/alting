@@ -571,7 +571,11 @@ impl AltingClient {
             .map_err(|_| ClientError::InvalidUrl(ws_url.to_string(), "ws scheme".to_string()))?;
 
         let (mut stream, _) = connect_async(ws_url.as_str()).await?;
-        let hello = serde_json::to_string(&ClientFrame::Hello { token, last_seq })?;
+        let hello = serde_json::to_string(&ClientFrame::Hello {
+            token,
+            last_seq,
+            caps: vec![alting_protocol::CLIENT_RELEASE_PUSH.to_string()],
+        })?;
         stream.send(WsMessage::Text(hello.into())).await?;
 
         Ok(WsConnection { stream })
@@ -588,7 +592,13 @@ impl WsConnection {
             match msg? {
                 WsMessage::Text(text) => {
                     let frame: ServerFrame = serde_json::from_str(&text)?;
-                    return Ok(Some(frame));
+                    match alting_protocol::accepted_server_frame(frame) {
+                        None => {
+                            tracing::debug!("skipping unknown server frame");
+                            continue;
+                        }
+                        Some(frame) => return Ok(Some(frame)),
+                    }
                 }
                 WsMessage::Close(_) => return Ok(None),
                 WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Binary(_) | WsMessage::Frame(_) => {}

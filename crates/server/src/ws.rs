@@ -35,8 +35,17 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         _ => return,
     };
 
-    let (token, last_seq) = match serde_json::from_str::<ClientFrame>(&hello_msg) {
-        Ok(ClientFrame::Hello { token, last_seq }) => (token, last_seq),
+    let (token, last_seq, wants_release_push) = match serde_json::from_str::<ClientFrame>(&hello_msg)
+    {
+        Ok(ClientFrame::Hello {
+            token,
+            last_seq,
+            caps,
+        }) => (
+            token,
+            last_seq,
+            alting_protocol::wants_client_release_push(&caps),
+        ),
         _ => {
             let _ = send_frame(
                 &mut sender,
@@ -191,6 +200,16 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         }
                     }
                     Ok(HubItem::PromptResolved { .. }) => {}
+                    Ok(HubItem::ClientRelease { tag }) => {
+                        if let Some(frame) = crate::release_check::client_release_frame(
+                            wants_release_push,
+                            &tag,
+                        ) {
+                            if send_frame(&mut sender, &frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(principal = %auth.principal_id, skipped, "ws subscriber lagged");
                         let current = current_head_seq(&state.pool).await.unwrap_or(head_seq);

@@ -2009,6 +2009,15 @@ fn spawn_ws_loop(
                                         last_seq = last_seq.max(head_seq);
                                         let _ = tx.send(BackendMsg::WsResyncNeeded);
                                     }
+                                    Ok(Some(ServerFrame::ClientReleaseAvailable { tag })) => {
+                                        let hint = crate::update_check::hint_from_announced_release(
+                                            env!("CARGO_PKG_VERSION"),
+                                            Some(&tag),
+                                        );
+                                        if tx.send(BackendMsg::UpdateAvailable(hint)).is_err() {
+                                            break;
+                                        }
+                                    }
                                     Ok(Some(_)) => {}
                                     Ok(None) | Err(_) => break,
                                 }

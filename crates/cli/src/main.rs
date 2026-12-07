@@ -597,7 +597,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             trigger.channel_id
                         );
                     }
-                    ServerFrame::Pong => {}
+                    ServerFrame::Pong
+                    | ServerFrame::ClientReleaseAvailable { .. }
+                    | ServerFrame::Unknown => {}
                 }
             }
         }
