@@ -33,7 +33,7 @@ pub fn build_core_staticlib(root: &Path, target: &str, release: bool) -> Result<
         "-p",
         "alting-core",
         "--lib",
-        "--offline",
+        "--locked",
         "--target",
         target,
     ]);

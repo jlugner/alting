@@ -144,7 +144,7 @@ fn build_xcframework(root: &Path, release: bool, include_ios: bool) -> Result<()
     let mut build_cmd = Command::new(&cargo);
     build_cmd
         .current_dir(root)
-        .args(["build", "-p", "alting-core", "--offline"]);
+        .args(["build", "-p", "alting-core", "--locked"]);
     if release {
         build_cmd.arg("--release");
     }
