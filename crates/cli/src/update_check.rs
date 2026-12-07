@@ -1,7 +1,6 @@
 use std::cmp::Ordering;
 use std::time::Duration;
 
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
 const LATEST_URL: &str = "https://github.com/jlugner/alting/releases/latest";
 
@@ -14,6 +13,10 @@ pub enum ReleaseCheck {
 
 pub fn checks_disabled(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
+}
+
+pub fn hint_from_announced_release(current: &str, announced: Option<&str>) -> Option<String> {
+    announced.and_then(|tag| newer_release_tag(current, tag))
 }
 
 pub fn update_available_hint(tag: &str) -> String {
@@ -269,6 +272,17 @@ mod tests {
         assert!(!checks_disabled(Some("0")));
         assert!(!checks_disabled(Some("true")));
         assert!(!checks_disabled(Some("")));
+    }
+
+    #[test]
+    fn announced_release_sets_the_hint_only_when_it_is_newer() {
+        assert_eq!(
+            hint_from_announced_release("0.1.12", Some("v0.1.13")).as_deref(),
+            Some("v0.1.13")
+        );
+        assert_eq!(hint_from_announced_release("0.1.12", Some("v0.1.12")), None);
+        assert_eq!(hint_from_announced_release("0.1.12", Some("v0.1.11")), None);
+        assert_eq!(hint_from_announced_release("0.1.12", None), None);
     }
 
     #[test]

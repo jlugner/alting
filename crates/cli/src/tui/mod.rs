@@ -72,6 +72,7 @@ enum BackendMsg {
         channels: Vec<ChannelView>,
         agents: Vec<AgentConfigView>,
         principals: Vec<PrincipalView>,
+        head_seq: Option<i64>,
     },
     ChannelMessages {
         channel_id: ChannelId,
@@ -117,6 +118,7 @@ enum BackendMsg {
 
 struct TerminalGuard {
     mouse_enabled: bool,
+    restore_screen: bool,
 }
 
 impl TerminalGuard {
@@ -129,12 +131,26 @@ impl TerminalGuard {
         }
         Ok(Self {
             mouse_enabled: enable_mouse,
+            restore_screen: true,
         })
+    }
+
+    fn handoff_to_relaunch(&mut self) {
+        self.restore_screen = false;
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        if self.mouse_enabled {
+            let _ = execute!(stdout, DisableMouseCapture);
+        }
+        let _ = execute!(stdout, DisableBracketedPaste);
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        if !self.restore_screen {
+            return;
+        }
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
         if self.mouse_enabled {
@@ -164,7 +180,7 @@ pub async fn run_tui(
         default_hook(info);
     }));
 
-    let _guard = TerminalGuard::enter(!args.no_mouse)?;
+    let mut guard = TerminalGuard::enter(!args.no_mouse)?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -270,13 +286,15 @@ pub async fn run_tui(
     if let Some(h) = ws_handle {
         h.abort();
     }
-    if let Some(session) = &state.update {
-        if matches!(
-            session.phase,
-            crate::self_update::UpdatePhase::Succeeded { ticks_left: 0, .. }
-        ) {
-            return Ok(TuiExit::Relaunch(session.relaunch_exe.clone()));
-        }
+    let relaunch = state.update.as_ref().and_then(|session| {
+        session
+            .relaunch_due(std::time::Instant::now())
+            .then(|| session.relaunch_exe.clone())
+    });
+    drop(terminal);
+    if let Some(exe) = relaunch {
+        guard.handoff_to_relaunch();
+        return Ok(TuiExit::Relaunch(exe));
     }
     Ok(TuiExit::Quit)
 }
@@ -344,8 +362,12 @@ fn handle_backend_msg(
             channels,
             agents,
             principals,
+            head_seq,
         } => {
             state.me = Some(me);
+            if let Some(head_seq) = head_seq {
+                state.install_unread_snapshot(&channels, head_seq);
+            }
             state.channels = channels;
             state.agents = agents;
             state.principals = principals;
@@ -398,7 +420,7 @@ fn handle_backend_msg(
             }
         }
         BackendMsg::MessageUpserted(m) => {
-            state.upsert_message(m, false);
+            state.upsert_message(m, false, 0);
         }
         BackendMsg::MessageDeleted(id) => {
             state.delete_message_by_id(&id);
@@ -422,7 +444,13 @@ fn handle_backend_msg(
             state.connection = conn;
         }
         BackendMsg::WsEvent(ev) => {
+            let mark_read = state.should_mark_open_channel_read(&ev);
             state.apply_event(ev);
+            if mark_read {
+                if let Some(channel_id) = state.selected_channel_id.clone() {
+                    spawn_mark_channel_read(client.clone(), channel_id, tx.clone());
+                }
+            }
         }
         BackendMsg::WsActivity {
             principal_id,
@@ -637,22 +665,14 @@ fn spawn_update_checker(tx: mpsc::UnboundedSender<BackendMsg>) {
         return;
     }
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(crate::update_check::CHECK_INTERVAL);
-        loop {
-            interval.tick().await;
-            match crate::update_check::check_release(env!("CARGO_PKG_VERSION")).await {
-                crate::update_check::ReleaseCheck::Newer(tag) => {
-                    if tx.send(BackendMsg::UpdateAvailable(Some(tag))).is_err() {
-                        break;
-                    }
-                }
-                crate::update_check::ReleaseCheck::Current => {
-                    if tx.send(BackendMsg::UpdateAvailable(None)).is_err() {
-                        break;
-                    }
-                }
-                crate::update_check::ReleaseCheck::Unavailable => {}
+        match crate::update_check::check_release(env!("CARGO_PKG_VERSION")).await {
+            crate::update_check::ReleaseCheck::Newer(tag) => {
+                let _ = tx.send(BackendMsg::UpdateAvailable(Some(tag)));
             }
+            crate::update_check::ReleaseCheck::Current => {
+                let _ = tx.send(BackendMsg::UpdateAvailable(None));
+            }
+            crate::update_check::ReleaseCheck::Unavailable => {}
         }
     });
 }
@@ -1855,7 +1875,8 @@ fn select_channel_and_load(
 ) {
     state.save_current_draft();
     state.selected_channel_id = Some(channel_id.clone());
-    state.unread_counts.remove(&channel_id);
+    state.clear_local_unread(&channel_id);
+    spawn_mark_channel_read(client.clone(), channel_id.clone(), tx.clone());
     state.messages.clear();
     state.selected_message_idx = None;
     state.scroll_from_bottom = 0;
@@ -1978,11 +1999,9 @@ fn spawn_bootstrap(client: AltingClient, tx: mpsc::UnboundedSender<BackendMsg>) 
                 return;
             }
         };
-        let channels = client
-            .list_channels()
-            .await
-            .map(|r| r.channels)
-            .unwrap_or_default();
+        let listed = client.list_channels().await.ok();
+        let head_seq = listed.as_ref().map(|listed| listed.head_seq);
+        let channels = listed.map(|listed| listed.channels).unwrap_or_default();
         let agents = client
             .list_agents()
             .await
@@ -1999,6 +2018,7 @@ fn spawn_bootstrap(client: AltingClient, tx: mpsc::UnboundedSender<BackendMsg>) 
             channels,
             agents,
             principals,
+            head_seq,
         });
     });
 }
@@ -2034,8 +2054,23 @@ fn spawn_ws_loop(
                             }
                             frame = ws.next_frame() => {
                                 match frame {
-                                    Ok(Some(ServerFrame::Welcome { head_seq, .. }))
-                                    | Ok(Some(ServerFrame::CaughtUp { head_seq })) => {
+                                    Ok(Some(ServerFrame::Welcome {
+                                        head_seq,
+                                        client_release,
+                                        ..
+                                    })) => {
+                                        last_seq = last_seq.max(head_seq);
+                                        let hint = crate::update_check::hint_from_announced_release(
+                                            env!("CARGO_PKG_VERSION"),
+                                            client_release.as_deref(),
+                                        );
+                                        if client_release.is_some()
+                                            && tx.send(BackendMsg::UpdateAvailable(hint)).is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Ok(Some(ServerFrame::CaughtUp { head_seq })) => {
                                         last_seq = last_seq.max(head_seq);
                                     }
                                     Ok(Some(ServerFrame::Event { event })) => {
@@ -2048,6 +2083,15 @@ fn spawn_ws_loop(
                                     Ok(Some(ServerFrame::ResyncRequired { head_seq })) => {
                                         last_seq = last_seq.max(head_seq);
                                         let _ = tx.send(BackendMsg::WsResyncNeeded);
+                                    }
+                                    Ok(Some(ServerFrame::ClientReleaseAvailable { tag })) => {
+                                        let hint = crate::update_check::hint_from_announced_release(
+                                            env!("CARGO_PKG_VERSION"),
+                                            Some(&tag),
+                                        );
+                                        if tx.send(BackendMsg::UpdateAvailable(hint)).is_err() {
+                                            break;
+                                        }
                                     }
                                     Ok(Some(_)) => {}
                                     Ok(None) | Err(_) => break,
@@ -2068,6 +2112,18 @@ fn spawn_ws_loop(
             }
         }
     })
+}
+
+fn spawn_mark_channel_read(
+    client: AltingClient,
+    channel_id: ChannelId,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        if let Err(err) = client.mark_channel_read(channel_id.as_str()).await {
+            let _ = tx.send(BackendMsg::Toast(format!("Mark read failed: {err}"), true));
+        }
+    });
 }
 
 fn spawn_load_channel(
@@ -2658,6 +2714,7 @@ mod tests {
         PrincipalKind, ReactionGroup,
     };
     use ratatui::backend::TestBackend;
+    use unicode_width::UnicodeWidthStr;
 
     fn sample_state() -> AppState {
         let mut state = AppState::new("https://alting.example.com".to_string());
@@ -2691,6 +2748,8 @@ mod tests {
             is_member: true,
             created_by: human.id.clone(),
             created_at: 1_796_500_000_000,
+            last_read_seq: 0,
+            unread_count: 0,
         };
 
         state.me = Some(human.clone());
@@ -2861,6 +2920,8 @@ mod tests {
             is_member: true,
             created_by: me.id.clone(),
             created_at: 1_796_500_100_000,
+            last_read_seq: 0,
+            unread_count: 0,
         };
         state.apply_event(EventEnvelope {
             seq: 11,
@@ -2886,6 +2947,8 @@ mod tests {
             is_member: true,
             created_by: bob.id.clone(),
             created_at: 1_796_500_100_000,
+            last_read_seq: 0,
+            unread_count: 0,
         };
         state.apply_event(envelope(
             "channel.created",
@@ -3029,13 +3092,49 @@ mod tests {
 
         state.available_update = Some("v0.1.9".to_string());
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
-        assert!(buffer_text(&term).contains("ctrl+u: update v0.1.9"));
+        let with_update = buffer_text(&term);
+        assert!(with_update.contains("Enter send"));
+        assert!(with_update.contains("ctrl+u: update v0.1.9"));
 
         state.set_toast("Signed in", false);
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let toast = buffer_text(&term);
         assert!(toast.contains("Signed in"));
         assert!(!toast.contains("ctrl+u: update"));
+    }
+
+    #[test]
+    fn update_footer_keeps_the_notice_and_truncates_hints_first() {
+        let hints = " INSERT  ·  Enter send  ·  Esc navigate  ·  Ctrl+K jump";
+        let wide = ui::layout_update_footer(hints, "v0.1.9", 100);
+        assert_eq!(wide.hints, hints);
+        assert_eq!(wide.notice, "ctrl+u: update v0.1.9");
+        assert_eq!(
+            wide.hints.width() + wide.gap.width() + wide.notice.width(),
+            100
+        );
+
+        let medium = ui::layout_update_footer(hints, "v0.1.9", 40);
+        assert!(medium.hints.starts_with(" I"));
+        assert!(medium.hints.width() < hints.width());
+        assert_eq!(medium.notice, "ctrl+u: update v0.1.9");
+        assert_eq!(
+            medium.hints.width() + medium.gap.width() + medium.notice.width(),
+            40
+        );
+
+        let narrow = ui::layout_update_footer(hints, "v0.1.9", 20);
+        assert_eq!(narrow.notice, "U: update v0.1.9");
+        assert!(narrow.hints.width() < hints.width());
+        assert_eq!(
+            narrow.hints.width() + narrow.gap.width() + narrow.notice.width(),
+            20
+        );
+
+        let tight = ui::layout_update_footer(hints, "v0.1.9", 8);
+        assert_eq!(tight.hints, "");
+        assert_eq!(tight.notice, "U: upda…");
+        assert_eq!(tight.notice.width(), 8);
     }
 
     #[test]

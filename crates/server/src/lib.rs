@@ -4,10 +4,13 @@ pub mod db;
 pub mod error;
 pub mod hub;
 pub mod mcp_http;
+pub mod release_check;
 pub mod service;
 pub mod storage;
 pub mod wakeup;
 pub mod ws;
+
+use std::sync::{Arc, RwLock};
 
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, patch, post};
@@ -15,7 +18,6 @@ use axum::Router;
 use hub::Hub;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
-use std::sync::Arc;
 use storage::BlobStore;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -30,6 +32,7 @@ pub struct AppState {
     pub storage: Arc<BlobStore>,
     pub max_upload_bytes: usize,
     pub releases_dir: PathBuf,
+    pub client_release: Arc<RwLock<Option<String>>>,
 }
 
 impl AppState {
@@ -61,6 +64,7 @@ impl AppState {
             storage,
             max_upload_bytes,
             releases_dir,
+            client_release: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -102,6 +106,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/channels/{id}/messages",
             get(api::list_messages).post(api::send_message),
         )
+        .route("/api/v1/channels/{id}/read", post(api::mark_channel_read))
         .route(
             "/api/v1/messages/{id}",
             patch(api::update_message).delete(api::delete_message),

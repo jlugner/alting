@@ -95,6 +95,14 @@ pub struct ListPrincipalsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListChannelsResponse {
     pub channels: Vec<ChannelView>,
+    #[serde(default)]
+    pub head_seq: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarkReadResponse {
+    pub channel_id: ChannelId,
+    pub last_read_seq: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

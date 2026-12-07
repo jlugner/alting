@@ -4,8 +4,9 @@ use alting_protocol::{
     CreateAgentResponse, CreateChannelRequest, CreateInviteRequest, CreateInviteResponse,
     CreatePromptRequest, InteractivePromptView, ListAgentsResponse, ListChannelsResponse,
     ListMessagesQuery, ListMessagesResponse, ListPinsResponse, ListPrincipalsResponse,
-    LoginRequest, MessageId, MessageView, OpenDmRequest, PrincipalId, PrincipalView, PromptId,
-    ReactionRequest, RegisterRequest, ResolvePromptRequest, SearchQuery, SearchResponse,
+    LoginRequest, MarkReadResponse, MessageId, MessageView, OpenDmRequest, PrincipalId,
+    PrincipalView, PromptId, ReactionRequest, RegisterRequest, ResolvePromptRequest,
+    SearchQuery, SearchResponse,
     SendMessageRequest, ServerFrame, SetActivityRequest, ThreadResponse, TokenScope,
     UpdateAgentRequest, UpdateMessageRequest, UpdateProfileRequest, WaitEventsQuery,
     WaitEventsResponse,
@@ -282,6 +283,17 @@ impl AltingClient {
         let token = self.require_token()?;
         let url = self.endpoint("api/v1/channels")?;
         let resp = self.http.get(url).bearer_auth(token).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn mark_channel_read(
+        &self,
+        channel_ref: &str,
+    ) -> Result<MarkReadResponse, ClientError> {
+        let token = self.require_token()?;
+        let slug = channel_ref.trim_start_matches('#');
+        let url = self.endpoint(&format!("api/v1/channels/{slug}/read"))?;
+        let resp = self.http.post(url).bearer_auth(token).send().await?;
         Self::parse_response(resp).await
     }
 
@@ -588,7 +600,13 @@ impl WsConnection {
             match msg? {
                 WsMessage::Text(text) => {
                     let frame: ServerFrame = serde_json::from_str(&text)?;
-                    return Ok(Some(frame));
+                    match alting_protocol::accepted_server_frame(frame) {
+                        None => {
+                            tracing::debug!("skipping unknown server frame");
+                            continue;
+                        }
+                        Some(frame) => return Ok(Some(frame)),
+                    }
                 }
                 WsMessage::Close(_) => return Ok(None),
                 WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Binary(_) | WsMessage::Frame(_) => {}
