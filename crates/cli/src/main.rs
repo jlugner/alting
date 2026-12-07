@@ -3,6 +3,7 @@ mod bridge;
 mod config;
 mod invite_link;
 mod mcp_stdio;
+mod secret;
 mod tui;
 mod ui_cmd;
 
@@ -20,10 +21,10 @@ use std::path::PathBuf;
 #[derive(Debug, Parser)]
 #[command(name = "alting", about = "Alting CLI for humans and agents")]
 struct Cli {
-    #[arg(long, env = "ALTING_URL")]
+    #[arg(long, env = "ALTING_URL", global = true)]
     url: Option<String>,
 
-    #[arg(long, env = "ALTING_TOKEN")]
+    #[arg(long, env = "ALTING_TOKEN", global = true)]
     token: Option<String>,
 
     #[arg(long, env = "ALTING_CONFIG")]
@@ -43,8 +44,8 @@ enum Command {
     Bootstrap {
         #[arg(long)]
         username: String,
-        #[arg(long)]
-        password: String,
+        #[command(flatten)]
+        password: secret::PasswordArgs,
         #[arg(long)]
         display_name: Option<String>,
         #[arg(long)]
@@ -61,8 +62,8 @@ enum Command {
         invite: String,
         #[arg(long)]
         username: String,
-        #[arg(long)]
-        password: String,
+        #[command(flatten)]
+        password: secret::PasswordArgs,
         #[arg(long)]
         display_name: Option<String>,
         #[arg(long)]
@@ -72,8 +73,8 @@ enum Command {
     Login {
         #[arg(long)]
         username: String,
-        #[arg(long)]
-        password: String,
+        #[command(flatten)]
+        password: secret::PasswordArgs,
     },
     /// Show the currently authenticated principal
     Me,
@@ -279,6 +280,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             display_name,
             email,
         } => {
+            let password = password.resolve(true)?;
             let res = client
                 .bootstrap_owner(&BootstrapOwnerRequest {
                     username: username.clone(),
@@ -319,6 +321,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             display_name,
             email,
         } => {
+            let password = password.resolve(true)?;
             let res = client
                 .register(&RegisterRequest {
                     invite_code: invite,
@@ -337,6 +340,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::Login { username, password } => {
+            let password = password.resolve(false)?;
             let res = client
                 .login(&LoginRequest {
                     username,
@@ -715,4 +719,78 @@ fn save_auth(
     cfg.username = Some(username.to_string());
     cfg.token = Some(token.to_string());
     save_config(cfg_path, cfg)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn command_tree_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn bootstrap_without_password_flags_prompts() {
+        let cli = parse(&["alting", "bootstrap", "--username", "u"]).unwrap();
+        match cli.command {
+            Some(Command::Bootstrap {
+                username, password, ..
+            }) => {
+                assert_eq!(username, "u");
+                assert_eq!(password.password, None);
+                assert!(!password.password_stdin);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn url_is_accepted_after_the_subcommand() {
+        let cli = parse(&["alting", "bootstrap", "--url", "http://127.0.0.1:9", "--username", "u"])
+            .unwrap();
+        assert_eq!(cli.url.as_deref(), Some("http://127.0.0.1:9"));
+        assert!(matches!(cli.command, Some(Command::Bootstrap { .. })));
+    }
+
+    #[test]
+    fn url_is_still_accepted_before_the_subcommand() {
+        let cli = parse(&["alting", "--url", "http://127.0.0.1:9", "bootstrap", "--username", "u"])
+            .unwrap();
+        assert_eq!(cli.url.as_deref(), Some("http://127.0.0.1:9"));
+        assert!(matches!(cli.command, Some(Command::Bootstrap { .. })));
+    }
+
+    #[test]
+    fn token_is_accepted_after_the_subcommand() {
+        let cli = parse(&["alting", "bootstrap", "--username", "u", "--token", "abc"]).unwrap();
+        assert_eq!(cli.token.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn password_and_password_stdin_conflict() {
+        let err = parse(&[
+            "alting",
+            "bootstrap",
+            "--username",
+            "u",
+            "--password",
+            "secret",
+            "--password-stdin",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn bootstrap_help_warns_about_shell_history() {
+        let err = parse(&["alting", "bootstrap", "--help"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(err.to_string().contains("shell history"));
+    }
 }
