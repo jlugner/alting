@@ -38,7 +38,11 @@ impl PasswordArgs {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "alting", about = "Alting CLI for humans and agents")]
+#[command(
+    name = "alting",
+    about = "Alting CLI for humans and agents",
+    version = env!("CARGO_PKG_VERSION")
+)]
 struct Cli {
     #[arg(long, global = true, env = "ALTING_URL")]
     url: Option<String>,
@@ -670,9 +674,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn strip_deleted_exe_suffix(path: PathBuf) -> PathBuf {
+    const SUFFIX: &str = " (deleted)";
+    if let Some(text) = path.to_str() {
+        if let Some(stripped) = text.strip_suffix(SUFFIX) {
+            return PathBuf::from(stripped);
+        }
+        return path;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        if let Some(stripped) = bytes.strip_suffix(SUFFIX.as_bytes()) {
+            return PathBuf::from(std::ffi::OsStr::from_bytes(stripped));
+        }
+    }
+    path
+}
+
 fn run_self_update_and_restart() -> Result<(), Box<dyn std::error::Error>> {
+    // install(1) unlinks the running binary. Resolve the on-disk path first.
+    // After that, /proc/self/exe ends in " (deleted)" and exec returns ENOENT.
+    let exe = strip_deleted_exe_suffix(std::env::current_exe()?);
     run_self_update(None, false)?;
-    let exe = std::env::current_exe()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
     {
@@ -978,5 +1003,63 @@ mod tests {
             "secret"
         );
         assert!(resolve_password(Some(String::new()), false, false).is_err());
+    }
+
+    #[test]
+    fn relaunch_path_drops_linux_deleted_suffix() {
+        let deleted = PathBuf::from("/home/dev/.local/bin/alting (deleted)");
+        assert_eq!(
+            strip_deleted_exe_suffix(deleted),
+            PathBuf::from("/home/dev/.local/bin/alting")
+        );
+    }
+
+    #[test]
+    fn relaunch_path_keeps_a_live_exe_path() {
+        let live = PathBuf::from("/home/dev/.local/bin/alting");
+        assert_eq!(strip_deleted_exe_suffix(live.clone()), live);
+    }
+
+    #[test]
+    fn relaunch_path_keeps_deleted_marker_inside_a_directory() {
+        let path = PathBuf::from("/tmp/alting (deleted)/alting");
+        assert_eq!(strip_deleted_exe_suffix(path.clone()), path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relaunch_path_drops_deleted_suffix_on_non_utf8_bytes() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut bytes = b"/tmp/alting".to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(b" (deleted)");
+        let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        let got = strip_deleted_exe_suffix(path);
+        assert_eq!(got.as_os_str().as_bytes(), b"/tmp/alting\xff");
+    }
+
+    #[test]
+    fn version_flag_prints_cargo_pkg_version() {
+        let err = Cli::try_parse_from(["alting", "--version"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert_eq!(
+            err.to_string(),
+            format!("alting {}\n", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn update_version_option_still_selects_a_release_tag() {
+        let cli = Cli::try_parse_from(["alting", "update", "--version", "v0.1.6"]).unwrap();
+        match cli.command {
+            Some(Command::Update {
+                version,
+                from_source,
+            }) => {
+                assert_eq!(version.as_deref(), Some("v0.1.6"));
+                assert!(!from_source);
+            }
+            other => panic!("expected update, got {other:?}"),
+        }
     }
 }
