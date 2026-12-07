@@ -2023,6 +2023,18 @@ fn spawn_bootstrap(client: AltingClient, tx: mpsc::UnboundedSender<BackendMsg>) 
     });
 }
 
+struct WelcomeFollowUp {
+    last_seq: i64,
+    resync_directory: bool,
+}
+
+fn follow_up_welcome(last_seq: i64, head_seq: i64) -> WelcomeFollowUp {
+    WelcomeFollowUp {
+        last_seq: last_seq.max(head_seq),
+        resync_directory: false,
+    }
+}
+
 fn spawn_ws_loop(
     client: AltingClient,
     tx: mpsc::UnboundedSender<BackendMsg>,
@@ -2860,6 +2872,19 @@ mod tests {
             payload,
             created_at: 1_796_500_100_000,
         }
+    }
+
+    #[test]
+    fn welcome_resyncs_the_directory_without_acking_unapplied_events() {
+        let follow = follow_up_welcome(4, 9);
+        assert!(
+            follow.resync_directory,
+            "welcome must refetch channels and members"
+        );
+        assert_eq!(
+            follow.last_seq, 4,
+            "welcome head_seq is not applied yet, acking it skips the gap on the next reconnect"
+        );
     }
 
     #[test]

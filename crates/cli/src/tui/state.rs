@@ -79,6 +79,13 @@ impl SidebarEntry {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct DirectorySnapshot {
+    pub channels: Option<Vec<ChannelView>>,
+    pub agents: Option<Vec<AgentConfigView>>,
+    pub principals: Option<Vec<PrincipalView>>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct ComposerState {
     pub text: String,
     /// Cursor position in Unicode scalar values (`char` index).
@@ -1331,6 +1338,18 @@ impl AppState {
         }
     }
 
+    pub fn merge_directory(&mut self, snapshot: DirectorySnapshot) {
+        if let Some(channels) = snapshot.channels {
+            self.channels = channels;
+        }
+        if let Some(agents) = snapshot.agents {
+            self.agents = agents;
+        }
+        if let Some(principals) = snapshot.principals {
+            self.principals = principals;
+        }
+    }
+
     pub fn upsert_channel(&mut self, channel: ChannelView) {
         if let Some(existing) = self.channels.iter_mut().find(|c| c.id == channel.id) {
             *existing = channel;
@@ -1952,5 +1971,79 @@ mod tests {
             state.apply_event(created(seq, &msg));
         }
         assert_eq!(state.unread_counts.get(&dm.id).copied(), None);
+    }
+
+    fn sidebar_labels(state: &AppState) -> Vec<String> {
+        state.sidebar_entries().into_iter().map(|entry| entry.label()).collect()
+    }
+
+    fn principal_created(seq: i64, actor: &PrincipalView, principal: &PrincipalView) -> EventEnvelope {
+        EventEnvelope {
+            seq,
+            event_type: "principal.created".to_string(),
+            channel_id: None,
+            thread_root_id: None,
+            actor_id: actor.id.clone(),
+            payload: serde_json::to_value(principal).unwrap(),
+            created_at: 1,
+        }
+    }
+
+    #[test]
+    fn directory_resync_merges_missed_people_and_keeps_later_joins() {
+        let mut state = AppState::new("http://127.0.0.1".to_string());
+        let me = person("jesper");
+        state.me = Some(me.clone());
+        state.principals = vec![me.clone()];
+
+        let bob = person("bob");
+        let mut ops = channel(Some("ops"));
+        ops.kind = ChannelKind::Private;
+        state.merge_directory(DirectorySnapshot {
+            channels: Some(vec![ops]),
+            agents: Some(vec![]),
+            principals: Some(vec![me.clone(), bob.clone()]),
+        });
+        let after_resync = sidebar_labels(&state);
+        assert!(
+            after_resync.iter().any(|label| label == "@bob"),
+            "person missed during disconnect missing after resync: {after_resync:?}"
+        );
+        assert!(
+            after_resync.iter().any(|label| label == "ops"),
+            "channel missed during disconnect missing after resync: {after_resync:?}"
+        );
+
+        let carol = person("carol");
+        state.apply_event(principal_created(3, &me, &carol));
+        let after_live = sidebar_labels(&state);
+        assert!(
+            after_live.iter().any(|label| label == "@carol"),
+            "join after reconnect missing from sidebar: {after_live:?}"
+        );
+
+        state.merge_directory(DirectorySnapshot {
+            channels: Some(vec![]),
+            agents: Some(vec![]),
+            principals: Some(vec![me.clone(), bob.clone()]),
+        });
+        let after_stale = sidebar_labels(&state);
+        assert!(
+            after_stale.iter().any(|label| label == "@carol"),
+            "stale directory snapshot removed a live join: {after_stale:?}"
+        );
+        assert!(
+            after_stale.iter().any(|label| label == "@bob"),
+            "resync dropped a person who is still on the server: {after_stale:?}"
+        );
+        assert!(
+            after_stale.iter().any(|label| label == "ops"),
+            "stale directory snapshot removed a channel: {after_stale:?}"
+        );
+        assert_eq!(
+            after_stale.iter().filter(|label| *label == "@carol").count(),
+            1,
+            "live join duplicated: {after_stale:?}"
+        );
     }
 }
