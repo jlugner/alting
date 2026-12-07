@@ -38,7 +38,11 @@ impl PasswordArgs {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "alting", about = "Alting CLI for humans and agents")]
+#[command(
+    name = "alting",
+    about = "Alting CLI for humans and agents",
+    version = env!("CARGO_PKG_VERSION")
+)]
 struct Cli {
     #[arg(long, global = true, env = "ALTING_URL")]
     url: Option<String>,
@@ -671,12 +675,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn strip_deleted_exe_suffix(path: PathBuf) -> PathBuf {
+    const SUFFIX: &str = " (deleted)";
+    if let Some(text) = path.to_str() {
+        if let Some(stripped) = text.strip_suffix(SUFFIX) {
+            return PathBuf::from(stripped);
+        }
+        return path;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        if let Some(stripped) = bytes.strip_suffix(SUFFIX.as_bytes()) {
+            return PathBuf::from(std::ffi::OsStr::from_bytes(stripped));
+        }
+    }
     path
 }
 
 fn run_self_update_and_restart() -> Result<(), Box<dyn std::error::Error>> {
+    // install(1) unlinks the running binary. Resolve the on-disk path first.
+    // After that, /proc/self/exe ends in " (deleted)" and exec returns ENOENT.
+    let exe = strip_deleted_exe_suffix(std::env::current_exe()?);
     run_self_update(None, false)?;
-    let exe = std::env::current_exe()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
     {
