@@ -791,6 +791,19 @@ mod tests {
     }
 
     #[test]
+    fn password_help_warns_that_the_flag_lands_in_shell_history() {
+        let mut help = Vec::new();
+        Cli::command()
+            .find_subcommand_mut("bootstrap")
+            .unwrap()
+            .write_help(&mut help)
+            .unwrap();
+        let text = String::from_utf8(help).unwrap();
+        assert!(text.contains("shell history"));
+        assert!(text.contains("password-stdin"));
+    }
+
+    #[test]
     fn password_flag_conflicts_with_password_stdin() {
         let both = parse("alting login --username u --password p --password-stdin");
         assert_eq!(
