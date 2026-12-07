@@ -139,6 +139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_upload_bytes,
         releases_dir.clone(),
     );
+    alting_server::release_check::spawn(state.clone());
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(args.bind).await?;

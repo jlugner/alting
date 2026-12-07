@@ -558,6 +558,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ServerFrame::Welcome {
                         principal_id,
                         head_seq,
+                        ..
                     } => {
                         eprintln!("connected as {principal_id} (head_seq={head_seq})");
                     }

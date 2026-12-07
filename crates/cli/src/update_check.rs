@@ -1,8 +1,6 @@
 use std::cmp::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
-pub const RECONNECT_DEBOUNCE: Duration = Duration::from_secs(60);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
 const LATEST_URL: &str = "https://github.com/jlugner/alting/releases/latest";
 
@@ -17,18 +15,8 @@ pub fn checks_disabled(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckReason {
-    Scheduled,
-    Reconnect,
-}
-
-pub fn should_check(reason: CheckReason, last: Option<Instant>, now: Instant) -> bool {
-    match reason {
-        CheckReason::Scheduled => true,
-        CheckReason::Reconnect => last
-            .is_none_or(|last| now.saturating_duration_since(last) >= RECONNECT_DEBOUNCE),
-    }
+pub fn hint_from_announced_release(current: &str, announced: Option<&str>) -> Option<String> {
+    announced.and_then(|tag| newer_release_tag(current, tag))
 }
 
 pub fn update_available_hint(tag: &str) -> String {
@@ -287,28 +275,14 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_checks_run_on_the_quarter_hour() {
-        assert_eq!(CHECK_INTERVAL, Duration::from_secs(15 * 60));
-        assert_eq!(RECONNECT_DEBOUNCE, Duration::from_secs(60));
-    }
-
-    #[test]
-    fn reconnect_checks_wait_a_full_minute() {
-        let now = Instant::now();
-        assert!(should_check(CheckReason::Scheduled, None, now));
-        assert!(should_check(CheckReason::Scheduled, Some(now), now));
-        assert!(should_check(CheckReason::Reconnect, None, now));
-        assert!(!should_check(CheckReason::Reconnect, Some(now), now));
-        assert!(!should_check(
-            CheckReason::Reconnect,
-            Some(now - Duration::from_secs(59)),
-            now
-        ));
-        assert!(should_check(
-            CheckReason::Reconnect,
-            Some(now - Duration::from_secs(60)),
-            now
-        ));
+    fn announced_release_sets_the_hint_only_when_it_is_newer() {
+        assert_eq!(
+            hint_from_announced_release("0.1.12", Some("v0.1.13")).as_deref(),
+            Some("v0.1.13")
+        );
+        assert_eq!(hint_from_announced_release("0.1.12", Some("v0.1.12")), None);
+        assert_eq!(hint_from_announced_release("0.1.12", Some("v0.1.11")), None);
+        assert_eq!(hint_from_announced_release("0.1.12", None), None);
     }
 
     #[test]

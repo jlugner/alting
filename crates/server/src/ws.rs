@@ -84,11 +84,18 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     };
 
+    let client_release = state
+        .client_release
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone());
+
     if send_frame(
         &mut sender,
         &ServerFrame::Welcome {
             principal_id: auth.principal_id.clone(),
             head_seq,
+            client_release,
         },
     )
     .await

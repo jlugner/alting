@@ -226,8 +226,7 @@ pub async fn run_tui(
 
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
-    let (update_check_tx, update_check_rx) = mpsc::unbounded_channel();
-    spawn_update_checker(tx.clone(), update_check_rx);
+    spawn_update_checker(tx.clone());
 
     loop {
         state.expire_ephemeral();
@@ -255,7 +254,6 @@ pub async fn run_tui(
                         &initial_channel,
                         &cfg_path,
                         &mut cfg,
-                        &update_check_tx,
                     );
                 }
             }
@@ -308,7 +306,6 @@ fn handle_backend_msg(
     initial_channel: &Option<String>,
     cfg_path: &PathBuf,
     cfg: &mut CliConfig,
-    update_check_tx: &mpsc::UnboundedSender<()>,
 ) {
     match msg {
         BackendMsg::AuthRequired(reason) => {
@@ -436,11 +433,7 @@ fn handle_backend_msg(
             state.set_toast("Prompt resolved", false);
         }
         BackendMsg::WsConnection(conn) => {
-            let previous = state.connection;
             state.connection = conn;
-            if previous == ConnectionState::Reconnecting && conn == ConnectionState::Connected {
-                let _ = update_check_tx.send(());
-            }
         }
         BackendMsg::WsEvent(ev) => {
             state.apply_event(ev);
@@ -621,45 +614,20 @@ async fn forward_installer_lines(
     }
 }
 
-fn spawn_update_checker(
-    tx: mpsc::UnboundedSender<BackendMsg>,
-    mut reconnects: mpsc::UnboundedReceiver<()>,
-) {
+fn spawn_update_checker(tx: mpsc::UnboundedSender<BackendMsg>) {
     if crate::update_check::checks_disabled(std::env::var("ALTING_NO_UPDATE_CHECK").ok().as_deref())
     {
         return;
     }
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(crate::update_check::CHECK_INTERVAL);
-        let mut last_check = None;
-        loop {
-            let reason = tokio::select! {
-                _ = interval.tick() => crate::update_check::CheckReason::Scheduled,
-                reconnect = reconnects.recv() => {
-                    if reconnect.is_none() {
-                        break;
-                    }
-                    crate::update_check::CheckReason::Reconnect
-                }
-            };
-            let now = std::time::Instant::now();
-            if !crate::update_check::should_check(reason, last_check, now) {
-                continue;
+        match crate::update_check::check_release(env!("CARGO_PKG_VERSION")).await {
+            crate::update_check::ReleaseCheck::Newer(tag) => {
+                let _ = tx.send(BackendMsg::UpdateAvailable(Some(tag)));
             }
-            last_check = Some(now);
-            match crate::update_check::check_release(env!("CARGO_PKG_VERSION")).await {
-                crate::update_check::ReleaseCheck::Newer(tag) => {
-                    if tx.send(BackendMsg::UpdateAvailable(Some(tag))).is_err() {
-                        break;
-                    }
-                }
-                crate::update_check::ReleaseCheck::Current => {
-                    if tx.send(BackendMsg::UpdateAvailable(None)).is_err() {
-                        break;
-                    }
-                }
-                crate::update_check::ReleaseCheck::Unavailable => {}
+            crate::update_check::ReleaseCheck::Current => {
+                let _ = tx.send(BackendMsg::UpdateAvailable(None));
             }
+            crate::update_check::ReleaseCheck::Unavailable => {}
         }
     });
 }
@@ -2011,8 +1979,23 @@ fn spawn_ws_loop(
                             }
                             frame = ws.next_frame() => {
                                 match frame {
-                                    Ok(Some(ServerFrame::Welcome { head_seq, .. }))
-                                    | Ok(Some(ServerFrame::CaughtUp { head_seq })) => {
+                                    Ok(Some(ServerFrame::Welcome {
+                                        head_seq,
+                                        client_release,
+                                        ..
+                                    })) => {
+                                        last_seq = last_seq.max(head_seq);
+                                        let hint = crate::update_check::hint_from_announced_release(
+                                            env!("CARGO_PKG_VERSION"),
+                                            client_release.as_deref(),
+                                        );
+                                        if client_release.is_some()
+                                            && tx.send(BackendMsg::UpdateAvailable(hint)).is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Ok(Some(ServerFrame::CaughtUp { head_seq })) => {
                                         last_seq = last_seq.max(head_seq);
                                     }
                                     Ok(Some(ServerFrame::Event { event })) => {
