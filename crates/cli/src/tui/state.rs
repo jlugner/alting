@@ -1340,13 +1340,19 @@ impl AppState {
 
     pub fn merge_directory(&mut self, snapshot: DirectorySnapshot) {
         if let Some(channels) = snapshot.channels {
-            self.channels = channels;
-        }
-        if let Some(agents) = snapshot.agents {
-            self.agents = agents;
+            for channel in channels {
+                self.upsert_channel(channel);
+            }
         }
         if let Some(principals) = snapshot.principals {
-            self.principals = principals;
+            for principal in principals {
+                self.upsert_principal(principal);
+            }
+        }
+        if let Some(agents) = snapshot.agents {
+            for agent in agents {
+                self.upsert_agent(agent);
+            }
         }
     }
 
