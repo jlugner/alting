@@ -1244,6 +1244,7 @@ fn draw_composer(
         frame.set_cursor_position((inner.x + col, inner.y + row));
     }
 }
+
 fn draw_mention_popup(
     frame: &mut Frame,
     candidates: &[alting_protocol::PrincipalView],
