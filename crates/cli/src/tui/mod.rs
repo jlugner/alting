@@ -72,6 +72,7 @@ enum BackendMsg {
         channels: Vec<ChannelView>,
         agents: Vec<AgentConfigView>,
         principals: Vec<PrincipalView>,
+        head_seq: Option<i64>,
     },
     ChannelMessages {
         channel_id: ChannelId,
@@ -109,7 +110,10 @@ enum BackendMsg {
     Toast(String, bool),
     UpdateAvailable(Option<String>),
     UpdateLine(String),
-    UpdateFinished { ok: bool, detail: String },
+    UpdateFinished {
+        ok: bool,
+        detail: String,
+    },
 }
 
 struct TerminalGuard {
@@ -358,8 +362,12 @@ fn handle_backend_msg(
             channels,
             agents,
             principals,
+            head_seq,
         } => {
             state.me = Some(me);
+            if let Some(head_seq) = head_seq {
+                state.install_unread_snapshot(&channels, head_seq);
+            }
             state.channels = channels;
             state.agents = agents;
             state.principals = principals;
@@ -412,7 +420,7 @@ fn handle_backend_msg(
             }
         }
         BackendMsg::MessageUpserted(m) => {
-            state.upsert_message(m, false);
+            state.upsert_message(m, false, 0);
         }
         BackendMsg::MessageDeleted(id) => {
             state.delete_message_by_id(&id);
@@ -436,7 +444,13 @@ fn handle_backend_msg(
             state.connection = conn;
         }
         BackendMsg::WsEvent(ev) => {
+            let mark_read = state.should_mark_open_channel_read(&ev);
             state.apply_event(ev);
+            if mark_read {
+                if let Some(channel_id) = state.selected_channel_id.clone() {
+                    spawn_mark_channel_read(client.clone(), channel_id, tx.clone());
+                }
+            }
         }
         BackendMsg::WsActivity {
             principal_id,
@@ -1800,7 +1814,8 @@ fn select_channel_and_load(
 ) {
     state.save_current_draft();
     state.selected_channel_id = Some(channel_id.clone());
-    state.unread_counts.remove(&channel_id);
+    state.clear_local_unread(&channel_id);
+    spawn_mark_channel_read(client.clone(), channel_id.clone(), tx.clone());
     state.messages.clear();
     state.selected_message_idx = None;
     state.scroll_from_bottom = 0;
@@ -1923,11 +1938,9 @@ fn spawn_bootstrap(client: AltingClient, tx: mpsc::UnboundedSender<BackendMsg>) 
                 return;
             }
         };
-        let channels = client
-            .list_channels()
-            .await
-            .map(|r| r.channels)
-            .unwrap_or_default();
+        let listed = client.list_channels().await.ok();
+        let head_seq = listed.as_ref().map(|listed| listed.head_seq);
+        let channels = listed.map(|listed| listed.channels).unwrap_or_default();
         let agents = client
             .list_agents()
             .await
@@ -1944,6 +1957,7 @@ fn spawn_bootstrap(client: AltingClient, tx: mpsc::UnboundedSender<BackendMsg>) 
             channels,
             agents,
             principals,
+            head_seq,
         });
     });
 }
@@ -2037,6 +2051,18 @@ fn spawn_ws_loop(
             }
         }
     })
+}
+
+fn spawn_mark_channel_read(
+    client: AltingClient,
+    channel_id: ChannelId,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        if let Err(err) = client.mark_channel_read(channel_id.as_str()).await {
+            let _ = tx.send(BackendMsg::Toast(format!("Mark read failed: {err}"), true));
+        }
+    });
 }
 
 fn spawn_load_channel(
@@ -2661,6 +2687,8 @@ mod tests {
             is_member: true,
             created_by: human.id.clone(),
             created_at: 1_796_500_000_000,
+            last_read_seq: 0,
+            unread_count: 0,
         };
 
         state.me = Some(human.clone());
@@ -2831,6 +2859,8 @@ mod tests {
             is_member: true,
             created_by: me.id.clone(),
             created_at: 1_796_500_100_000,
+            last_read_seq: 0,
+            unread_count: 0,
         };
         state.apply_event(EventEnvelope {
             seq: 11,
@@ -2856,6 +2886,8 @@ mod tests {
             is_member: true,
             created_by: bob.id.clone(),
             created_at: 1_796_500_100_000,
+            last_read_seq: 0,
+            unread_count: 0,
         };
         state.apply_event(envelope(
             "channel.created",

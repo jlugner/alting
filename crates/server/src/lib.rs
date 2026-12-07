@@ -106,6 +106,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/channels/{id}/messages",
             get(api::list_messages).post(api::send_message),
         )
+        .route("/api/v1/channels/{id}/read", post(api::mark_channel_read))
         .route(
             "/api/v1/messages/{id}",
             patch(api::update_message).delete(api::delete_message),
