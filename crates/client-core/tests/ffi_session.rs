@@ -385,3 +385,74 @@ async fn ffi_bootstrap_connect_and_receive_message_upserted() {
         .wait_for(|e| e.statuses.contains(&FfiConnectionStatus::Disconnected))
         .await;
 }
+
+#[tokio::test]
+async fn ffi_listener_receives_channel_the_member_was_invited_to() {
+    let (base_url, _server_dir) = spawn_test_server().await;
+    let owner_dir = TempDir::new().unwrap();
+    let engine = FfiClientEngine::new(owner_dir.path().to_str().unwrap().to_string()).unwrap();
+    let auth = engine
+        .bootstrap_owner(
+            base_url.clone(),
+            "dev".to_string(),
+            "password123".to_string(),
+            Some("Dev".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+    let owner_listener = TestListener::new();
+    let owner = engine
+        .connect_session(base_url.clone(), auth.token, owner_listener.clone())
+        .await
+        .unwrap();
+    owner_listener
+        .wait_for(|events| events.statuses.contains(&FfiConnectionStatus::Connected))
+        .await;
+
+    let invite = owner.create_invite(Some(2), Some(24)).await.unwrap();
+    let alice_auth = engine
+        .register(
+            base_url.clone(),
+            invite,
+            "alice".to_string(),
+            "password123".to_string(),
+            Some("Alice".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+    let alice_dir = TempDir::new().unwrap();
+    let alice_engine = FfiClientEngine::new(alice_dir.path().to_str().unwrap().to_string()).unwrap();
+    let alice_listener = TestListener::new();
+    let _alice = alice_engine
+        .connect_session(base_url, alice_auth.token, alice_listener.clone())
+        .await
+        .unwrap();
+    alice_listener
+        .wait_for(|events| events.statuses.contains(&FfiConnectionStatus::Connected))
+        .await;
+
+    let ops = owner
+        .create_channel(
+            "ops".to_string(),
+            FfiChannelKind::Private,
+            Some("Ops".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+    owner
+        .invite_member(ops.id, alice_auth.principal.id)
+        .await
+        .unwrap();
+
+    alice_listener
+        .wait_for(|events| {
+            events
+                .channels
+                .iter()
+                .any(|channel| channel.name.as_deref() == Some("ops") && channel.is_member)
+        })
+        .await;
+}

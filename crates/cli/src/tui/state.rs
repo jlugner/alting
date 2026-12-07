@@ -777,16 +777,46 @@ impl AppState {
         if channel.kind != ChannelKind::Dm {
             return None;
         }
-        let raw = channel.name.as_deref()?;
-        let clean = raw.strip_prefix('@').unwrap_or(raw);
+        let named = channel.name.as_deref().and_then(|raw| {
+            let clean = raw.strip_prefix('@').unwrap_or(raw);
+            self.principal_by_handle(clean)
+        });
+        let me_id = self.me.as_ref().map(|me| &me.id);
+        if let Some(peer) = named.clone() {
+            if me_id != Some(&peer.id) {
+                return Some(peer);
+            }
+        }
+        if me_id != Some(&channel.created_by) {
+            if let Some(creator) = self.principal_by_id(&channel.created_by) {
+                return Some(creator);
+            }
+        }
+        named
+    }
+
+    fn principal_by_handle(&self, handle: &str) -> Option<PrincipalView> {
         self.principals
             .iter()
-            .find(|p| p.handle.eq_ignore_ascii_case(clean))
+            .find(|p| p.handle.eq_ignore_ascii_case(handle))
             .cloned()
             .or_else(|| {
                 self.agents
                     .iter()
-                    .find(|a| a.principal.handle.eq_ignore_ascii_case(clean))
+                    .find(|a| a.principal.handle.eq_ignore_ascii_case(handle))
+                    .map(|a| a.principal.clone())
+            })
+    }
+
+    fn principal_by_id(&self, id: &PrincipalId) -> Option<PrincipalView> {
+        self.principals
+            .iter()
+            .find(|p| &p.id == id)
+            .cloned()
+            .or_else(|| {
+                self.agents
+                    .iter()
+                    .find(|a| &a.principal.id == id)
                     .map(|a| a.principal.clone())
             })
     }
@@ -1007,11 +1037,27 @@ impl AppState {
             }
             "channel.created" => {
                 if let Ok(ch) = serde_json::from_value::<ChannelView>(event.payload) {
-                    if let Some(existing) = self.channels.iter_mut().find(|c| c.id == ch.id) {
-                        *existing = ch;
-                    } else {
-                        self.channels.push(ch);
-                    }
+                    self.upsert_channel(ch);
+                }
+            }
+            "channel.member_joined" => {
+                if let Some(ch) = event
+                    .payload
+                    .get("channel")
+                    .cloned()
+                    .and_then(|value| serde_json::from_value::<ChannelView>(value).ok())
+                {
+                    self.upsert_channel(ch);
+                }
+            }
+            "principal.created" => {
+                if let Ok(principal) = serde_json::from_value::<PrincipalView>(event.payload) {
+                    self.upsert_principal(principal);
+                }
+            }
+            "agent.created" => {
+                if let Ok(agent) = serde_json::from_value::<AgentConfigView>(event.payload) {
+                    self.upsert_agent(agent);
                 }
             }
             "prompt.resolved" => {
@@ -1020,6 +1066,32 @@ impl AppState {
                 }
             }
             _ => {}
+        }
+    }
+
+    pub fn upsert_channel(&mut self, channel: ChannelView) {
+        if let Some(existing) = self.channels.iter_mut().find(|c| c.id == channel.id) {
+            *existing = channel;
+        } else {
+            self.channels.push(channel);
+        }
+    }
+
+    pub fn upsert_principal(&mut self, principal: PrincipalView) {
+        if let Some(existing) = self.principals.iter_mut().find(|p| p.id == principal.id) {
+            *existing = principal;
+        } else {
+            self.principals.push(principal);
+        }
+    }
+
+    pub fn upsert_agent(&mut self, agent: AgentConfigView) {
+        self.upsert_principal(agent.principal.clone());
+        if let Some(existing) = self.agents.iter_mut().find(|a| a.principal.id == agent.principal.id)
+        {
+            *existing = agent;
+        } else {
+            self.agents.push(agent);
         }
     }
 

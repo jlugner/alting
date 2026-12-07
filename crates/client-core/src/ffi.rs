@@ -1722,6 +1722,20 @@ async fn dispatch_event(
                 .await;
             }
         }
+        "channel.member_joined" => {
+            if let Some(channel) = event
+                .payload
+                .get("channel")
+                .cloned()
+                .and_then(|value| serde_json::from_value::<ChannelView>(value).ok())
+            {
+                let ffi_channel: FfiChannel = channel.into();
+                notify_listener(listener, move |l| {
+                    l.on_channel_created_or_updated(ffi_channel)
+                })
+                .await;
+            }
+        }
         "prompt.resolved" => {
             if let Ok(prompt) = serde_json::from_value::<InteractivePromptView>(event.payload) {
                 if let Some(resolution) = prompt.resolution {
