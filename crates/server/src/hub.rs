@@ -19,6 +19,9 @@ pub enum HubItem {
     PromptResolved {
         prompt: InteractivePromptView,
     },
+    ClientRelease {
+        tag: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -64,5 +67,9 @@ impl Hub {
 
     pub fn publish_prompt_resolved(&self, prompt: InteractivePromptView) {
         let _ = self.tx.send(HubItem::PromptResolved { prompt });
+    }
+
+    pub fn publish_client_release(&self, tag: String) {
+        let _ = self.tx.send(HubItem::ClientRelease { tag });
     }
 }

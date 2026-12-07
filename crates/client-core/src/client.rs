@@ -600,7 +600,13 @@ impl WsConnection {
             match msg? {
                 WsMessage::Text(text) => {
                     let frame: ServerFrame = serde_json::from_str(&text)?;
-                    return Ok(Some(frame));
+                    match alting_protocol::accepted_server_frame(frame) {
+                        None => {
+                            tracing::debug!("skipping unknown server frame");
+                            continue;
+                        }
+                        Some(frame) => return Ok(Some(frame)),
+                    }
                 }
                 WsMessage::Close(_) => return Ok(None),
                 WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Binary(_) | WsMessage::Frame(_) => {}

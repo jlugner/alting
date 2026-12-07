@@ -558,6 +558,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ServerFrame::Welcome {
                         principal_id,
                         head_seq,
+                        ..
                     } => {
                         eprintln!("connected as {principal_id} (head_seq={head_seq})");
                     }
@@ -596,7 +597,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             trigger.channel_id
                         );
                     }
-                    ServerFrame::Pong => {}
+                    ServerFrame::Pong
+                    | ServerFrame::ClientReleaseAvailable { .. }
+                    | ServerFrame::Unknown => {}
                 }
             }
         }
@@ -696,12 +699,21 @@ pub(crate) fn strip_deleted_exe_suffix(path: PathBuf) -> PathBuf {
     path
 }
 
+fn reveal_main_screen() {
+    let _ = crossterm::terminal::disable_raw_mode();
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::terminal::LeaveAlternateScreen
+    );
+}
+
 fn relaunch_installed(exe: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let err = std::process::Command::new(&exe).args(&args).exec();
+        reveal_main_screen();
         Err(Box::new(err))
     }
     #[cfg(not(unix))]

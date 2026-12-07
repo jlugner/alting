@@ -118,6 +118,7 @@ enum BackendMsg {
 
 struct TerminalGuard {
     mouse_enabled: bool,
+    restore_screen: bool,
 }
 
 impl TerminalGuard {
@@ -130,12 +131,26 @@ impl TerminalGuard {
         }
         Ok(Self {
             mouse_enabled: enable_mouse,
+            restore_screen: true,
         })
+    }
+
+    fn handoff_to_relaunch(&mut self) {
+        self.restore_screen = false;
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        if self.mouse_enabled {
+            let _ = execute!(stdout, DisableMouseCapture);
+        }
+        let _ = execute!(stdout, DisableBracketedPaste);
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        if !self.restore_screen {
+            return;
+        }
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
         if self.mouse_enabled {
@@ -165,7 +180,7 @@ pub async fn run_tui(
         default_hook(info);
     }));
 
-    let _guard = TerminalGuard::enter(!args.no_mouse)?;
+    let mut guard = TerminalGuard::enter(!args.no_mouse)?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -271,13 +286,15 @@ pub async fn run_tui(
     if let Some(h) = ws_handle {
         h.abort();
     }
-    if let Some(session) = &state.update {
-        if matches!(
-            session.phase,
-            crate::self_update::UpdatePhase::Succeeded { ticks_left: 0, .. }
-        ) {
-            return Ok(TuiExit::Relaunch(session.relaunch_exe.clone()));
-        }
+    let relaunch = state.update.as_ref().and_then(|session| {
+        session
+            .relaunch_due(std::time::Instant::now())
+            .then(|| session.relaunch_exe.clone())
+    });
+    drop(terminal);
+    if let Some(exe) = relaunch {
+        guard.handoff_to_relaunch();
+        return Ok(TuiExit::Relaunch(exe));
     }
     Ok(TuiExit::Quit)
 }
@@ -617,22 +634,14 @@ fn spawn_update_checker(tx: mpsc::UnboundedSender<BackendMsg>) {
         return;
     }
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(crate::update_check::CHECK_INTERVAL);
-        loop {
-            interval.tick().await;
-            match crate::update_check::check_release(env!("CARGO_PKG_VERSION")).await {
-                crate::update_check::ReleaseCheck::Newer(tag) => {
-                    if tx.send(BackendMsg::UpdateAvailable(Some(tag))).is_err() {
-                        break;
-                    }
-                }
-                crate::update_check::ReleaseCheck::Current => {
-                    if tx.send(BackendMsg::UpdateAvailable(None)).is_err() {
-                        break;
-                    }
-                }
-                crate::update_check::ReleaseCheck::Unavailable => {}
+        match crate::update_check::check_release(env!("CARGO_PKG_VERSION")).await {
+            crate::update_check::ReleaseCheck::Newer(tag) => {
+                let _ = tx.send(BackendMsg::UpdateAvailable(Some(tag)));
             }
+            crate::update_check::ReleaseCheck::Current => {
+                let _ = tx.send(BackendMsg::UpdateAvailable(None));
+            }
+            crate::update_check::ReleaseCheck::Unavailable => {}
         }
     });
 }
@@ -1984,8 +1993,23 @@ fn spawn_ws_loop(
                             }
                             frame = ws.next_frame() => {
                                 match frame {
-                                    Ok(Some(ServerFrame::Welcome { head_seq, .. }))
-                                    | Ok(Some(ServerFrame::CaughtUp { head_seq })) => {
+                                    Ok(Some(ServerFrame::Welcome {
+                                        head_seq,
+                                        client_release,
+                                        ..
+                                    })) => {
+                                        last_seq = last_seq.max(head_seq);
+                                        let hint = crate::update_check::hint_from_announced_release(
+                                            env!("CARGO_PKG_VERSION"),
+                                            client_release.as_deref(),
+                                        );
+                                        if client_release.is_some()
+                                            && tx.send(BackendMsg::UpdateAvailable(hint)).is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Ok(Some(ServerFrame::CaughtUp { head_seq })) => {
                                         last_seq = last_seq.max(head_seq);
                                     }
                                     Ok(Some(ServerFrame::Event { event })) => {
@@ -1998,6 +2022,15 @@ fn spawn_ws_loop(
                                     Ok(Some(ServerFrame::ResyncRequired { head_seq })) => {
                                         last_seq = last_seq.max(head_seq);
                                         let _ = tx.send(BackendMsg::WsResyncNeeded);
+                                    }
+                                    Ok(Some(ServerFrame::ClientReleaseAvailable { tag })) => {
+                                        let hint = crate::update_check::hint_from_announced_release(
+                                            env!("CARGO_PKG_VERSION"),
+                                            Some(&tag),
+                                        );
+                                        if tx.send(BackendMsg::UpdateAvailable(hint)).is_err() {
+                                            break;
+                                        }
                                     }
                                     Ok(Some(_)) => {}
                                     Ok(None) | Err(_) => break,
@@ -2620,6 +2653,7 @@ mod tests {
         PrincipalKind, ReactionGroup,
     };
     use ratatui::backend::TestBackend;
+    use unicode_width::UnicodeWidthStr;
 
     fn sample_state() -> AppState {
         let mut state = AppState::new("https://alting.example.com".to_string());
@@ -2961,13 +2995,49 @@ mod tests {
 
         state.available_update = Some("v0.1.9".to_string());
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
-        assert!(buffer_text(&term).contains("update v0.1.9 available, press U"));
+        let with_update = buffer_text(&term);
+        assert!(with_update.contains("Enter send"));
+        assert!(with_update.contains("update v0.1.9 available, press U"));
 
         state.set_toast("Signed in", false);
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let toast = buffer_text(&term);
         assert!(toast.contains("Signed in"));
         assert!(!toast.contains("available, press U"));
+    }
+
+    #[test]
+    fn update_footer_keeps_the_notice_and_truncates_hints_first() {
+        let hints = " INSERT  ·  Enter send  ·  Esc navigate  ·  Ctrl+K jump";
+        let wide = ui::layout_update_footer(hints, "v0.1.9", 100);
+        assert_eq!(wide.hints, hints);
+        assert_eq!(wide.notice, "update v0.1.9 available, press U");
+        assert_eq!(
+            wide.hints.width() + wide.gap.width() + wide.notice.width(),
+            100
+        );
+
+        let medium = ui::layout_update_footer(hints, "v0.1.9", 40);
+        assert!(medium.hints.starts_with(" I"));
+        assert!(medium.hints.width() < hints.width());
+        assert_eq!(medium.notice, "update v0.1.9 available, press U");
+        assert_eq!(
+            medium.hints.width() + medium.gap.width() + medium.notice.width(),
+            40
+        );
+
+        let narrow = ui::layout_update_footer(hints, "v0.1.9", 24);
+        assert_eq!(narrow.notice, "U: update v0.1.9");
+        assert!(narrow.hints.width() < hints.width());
+        assert_eq!(
+            narrow.hints.width() + narrow.gap.width() + narrow.notice.width(),
+            24
+        );
+
+        let tight = ui::layout_update_footer(hints, "v0.1.9", 8);
+        assert_eq!(tight.hints, "");
+        assert_eq!(tight.notice, "U: upda…");
+        assert_eq!(tight.notice.width(), 8);
     }
 
     #[test]
