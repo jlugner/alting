@@ -26,7 +26,6 @@ const BOT_COLOR: Color = Color::Magenta;
 const OK_COLOR: Color = Color::Green;
 const WARN_COLOR: Color = Color::Yellow;
 const ERR_COLOR: Color = Color::Red;
-const GOLD: Color = Color::Rgb(212, 164, 64);
 
 pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
@@ -1878,7 +1877,7 @@ fn draw_update_modal(frame: &mut Frame, state: &AppState, area: Rect) {
             lines.push(centered_line(
                 self_update::indeterminate_bar(frame_tick, 18),
                 width,
-                Style::default().fg(GOLD),
+                Style::default().fg(amber()),
             ));
             lines.push(centered_line(
                 step.clone(),
@@ -1933,7 +1932,7 @@ fn logo_lines(frame: u16, shimmer: bool, width: u16) -> Vec<Line<'static>> {
             let color = if shimmer {
                 gold_shade(index, frame)
             } else {
-                GOLD
+                amber()
             };
             Line::from(vec![
                 Span::raw(prefix.clone()),
@@ -1951,14 +1950,32 @@ fn centered_line(text: String, width: u16, style: Style) -> Line<'static> {
     ))
 }
 
+fn amber() -> Color {
+    if self_update::supports_truecolor(std::env::var("COLORTERM").ok().as_deref()) {
+        let (red, green, blue) = self_update::AMBER;
+        Color::Rgb(red, green, blue)
+    } else {
+        Color::Yellow
+    }
+}
+
 fn gold_shade(line: usize, frame: u16) -> Color {
-    const SHADES: [Color; 4] = [
-        Color::Rgb(140, 104, 40),
-        Color::Rgb(186, 140, 52),
-        Color::Rgb(255, 220, 140),
-        Color::Rgb(212, 164, 64),
+    let slot = (line + (frame as usize / 2)) % 4;
+    if !self_update::supports_truecolor(std::env::var("COLORTERM").ok().as_deref()) {
+        return if slot % 2 == 0 {
+            Color::Yellow
+        } else {
+            Color::LightYellow
+        };
+    }
+    const SHADES: [(u8, u8, u8); 4] = [
+        (184, 124, 48),
+        (232, 170, 80),
+        (255, 214, 140),
+        (210, 148, 62),
     ];
-    SHADES[(line + (frame as usize / 2)) % SHADES.len()]
+    let (red, green, blue) = SHADES[slot];
+    Color::Rgb(red, green, blue)
 }
 
 fn open_modal(frame: &mut Frame, rect: Rect, title: &str) -> Rect {

@@ -3040,12 +3040,12 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let empty = buffer_text(&term);
-        assert!(empty.contains("█▌"));
+        assert!(empty.contains("██  ╲"));
         assert!(empty.contains("No messages yet"));
 
         let mut short = Terminal::new(TestBackend::new(100, 20)).unwrap();
         short.draw(|f| ui::draw(f, &mut state)).unwrap();
-        assert!(!buffer_text(&short).contains("█▌"));
+        assert!(!buffer_text(&short).contains("██  ╲"));
 
         state.modal = Some(Modal::Login(LoginModal::new(
             "http://127.0.0.1:8080".into(),
@@ -3054,7 +3054,7 @@ mod tests {
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let sign_in = buffer_text(&term);
         assert!(sign_in.contains("Sign in to Alting"));
-        assert!(sign_in.contains("█▌"));
+        assert!(sign_in.contains("██  ╲"));
     }
 
     #[test]

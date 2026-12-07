@@ -4,14 +4,24 @@ use unicode_width::UnicodeWidthStr;
 
 #[rustfmt::skip]
 pub const LOGO: &[&str] = &[
-    "█▌",
-    "█▌╲",
-    "█▌ ╲",
-    "█▌",
-    "█▌╲",
-    "█▌ ╲",
-    "█▌",
+    "██╲",
+    "██ ╲",
+    "██  ╲",
+    "██",
+    "██╲",
+    "██ ╲",
+    "██  ╲",
+    "██",
 ];
+
+pub const AMBER: (u8, u8, u8) = (232, 170, 80);
+
+pub fn supports_truecolor(colorterm: Option<&str>) -> bool {
+    colorterm.is_some_and(|value| {
+        let value = value.trim();
+        value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")
+    })
+}
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SUCCESS_HOLD_TICKS: u8 = 4;
@@ -278,9 +288,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn logo_is_a_small_mark_and_hides_on_a_short_terminal() {
+    fn logo_is_ansuz_and_hides_on_a_short_terminal() {
         assert!((6..=8).contains(&LOGO.len()));
         assert!(logo_width() <= 12);
+        assert!(LOGO[0].contains('╲'));
+        assert!(!LOGO.last().unwrap().contains('╲'));
+        let branches: Vec<usize> = LOGO.iter().filter_map(|line| line.find('╲')).collect();
+        assert_eq!(branches.len(), 6);
+        assert_eq!(&branches[..3], &branches[3..]);
+        assert!(branches[0] < branches[1] && branches[1] < branches[2]);
+        assert_eq!(AMBER, (232, 170, 80));
+        assert!(supports_truecolor(Some("truecolor")));
+        assert!(supports_truecolor(Some(" 24bit ")));
+        assert!(!supports_truecolor(Some("256color")));
+        assert!(!supports_truecolor(None));
         assert!(logo_fits(40, 28));
         assert!(!logo_fits(39, 28));
         assert!(!logo_fits(80, 27));
