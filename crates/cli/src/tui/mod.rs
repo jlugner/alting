@@ -4,10 +4,10 @@ mod ui;
 use crate::config::{save_config, CliConfig};
 use alting_core::AltingClient;
 use alting_protocol::{
-    AgentConfigView, ChannelId, ChannelKind, ChannelView, CreateChannelRequest, EventEnvelope,
-    ListMessagesQuery, LoginRequest, MessageBlock, MessageId, MessageView, PrincipalId,
-    PrincipalView, PromptStyle, RegisterRequest, ResolvePromptRequest, SearchHit, SearchQuery,
-    SendMessageRequest, ServerFrame, UpdateMessageRequest,
+    AgentConfigView, ChannelId, ChannelKind, ChannelView, CreateChannelRequest,
+    CreateInviteRequest, EventEnvelope, ListMessagesQuery, LoginRequest, MessageBlock, MessageId,
+    MessageView, PrincipalId, PrincipalView, PromptStyle, RegisterRequest, ResolvePromptRequest,
+    SearchHit, SearchQuery, SendMessageRequest, ServerFrame, UpdateMessageRequest,
 };
 use clap::Args;
 use crossterm::{
@@ -22,8 +22,9 @@ use crossterm::{
 use futures_util::StreamExt;
 use ratatui::{backend::CrosstermBackend, Terminal};
 use state::{
-    channel_display_name, AppState, AuthMode, ConnectionState, CreateChannelField,
-    CreateChannelModal, FocusPane, InspectorKind, LoginField, LoginModal, Modal,
+    channel_display_name, AddBotField, AddBotForm, AddBotModal, AddBotMode, AddExistingBot,
+    AppState, AuthMode, BotCreateSubmission, ConnectionState, CreateChannelField,
+    CreateChannelModal, FocusPane, InspectorKind, InviteModal, LoginField, LoginModal, Modal,
     PromptResolveModal, QuickItem, QuickSwitcherModal, SidebarEntry, QUICK_EMOJIS,
 };
 use std::collections::HashSet;
@@ -93,6 +94,13 @@ enum BackendMsg {
         status: Option<String>,
     },
     WsResyncNeeded,
+    AgentCreated {
+        handle: String,
+        token: String,
+        webhook_error: Option<String>,
+    },
+    AgentAdded,
+    InviteCode(String),
     Toast(String, bool),
 }
 
@@ -386,14 +394,42 @@ fn handle_backend_msg(
                 spawn_load_channel(client.clone(), ch_id, tx.clone());
             }
         }
+        BackendMsg::AgentCreated {
+            handle,
+            token,
+            webhook_error,
+        } => {
+            state.modal = Some(Modal::AddBot(AddBotModal::show_token(
+                handle,
+                token,
+                webhook_error,
+            )));
+            spawn_bootstrap(client.clone(), tx.clone());
+        }
+        BackendMsg::AgentAdded => {
+            state.modal = None;
+            state.set_toast("Bot added to channel", false);
+            spawn_bootstrap(client.clone(), tx.clone());
+        }
+        BackendMsg::InviteCode(code) => {
+            state.modal = Some(Modal::Invite(InviteModal::from_code(&state.server_url, &code)));
+        }
         BackendMsg::Toast(msg, is_err) => {
             if is_err {
-                if let Some(Modal::CreateChannel(ref mut form)) = state.modal {
-                    form.submitting = false;
-                    form.error = Some(msg.clone());
-                } else if let Some(Modal::PromptResolve(ref mut p)) = state.modal {
-                    p.submitting = false;
-                    p.error = Some(msg.clone());
+                match &mut state.modal {
+                    Some(Modal::CreateChannel(form)) => {
+                        form.submitting = false;
+                        form.error = Some(msg.clone());
+                    }
+                    Some(Modal::PromptResolve(prompt)) => {
+                        prompt.submitting = false;
+                        prompt.error = Some(msg.clone());
+                    }
+                    Some(Modal::AddBot(modal)) => modal.apply_server_error(msg.clone()),
+                    Some(Modal::Invite(invite)) if matches!(invite, InviteModal::Working) => {
+                        *invite = InviteModal::fail(msg.clone());
+                    }
+                    _ => {}
                 }
             }
             state.set_toast(msg, is_err);
@@ -589,6 +625,8 @@ fn handle_sidebar_key(
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
         KeyCode::Char('/') => state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default())),
         KeyCode::Char('c') => state.modal = Some(Modal::CreateChannel(CreateChannelModal::default())),
+        KeyCode::Char('b') => state.modal = Some(Modal::AddBot(AddBotModal::Form(AddBotForm::default()))),
+        KeyCode::Char('n') => open_invite(state, client, tx),
         KeyCode::Char('j') | KeyCode::Down => {
             if !entries.is_empty() {
                 state.sidebar_index = (state.sidebar_index + 1).min(entries.len() - 1);
@@ -633,6 +671,8 @@ fn handle_timeline_key(
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
         KeyCode::Char('/') => state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default())),
         KeyCode::Char('c') => state.modal = Some(Modal::CreateChannel(CreateChannelModal::default())),
+        KeyCode::Char('b') => state.modal = Some(Modal::AddBot(AddBotModal::Form(AddBotForm::default()))),
+        KeyCode::Char('n') => open_invite(state, client, tx),
         KeyCode::Char('i') => {
             state.pending_delete_id = None;
             state.selected_message_idx = None;
@@ -1271,6 +1311,84 @@ fn handle_modal_key(
             }
             state.modal = Some(Modal::PromptResolve(p));
         }
+        modal @ Modal::AddBot(AddBotModal::Token { .. }) => {
+            if !matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+                state.modal = Some(modal);
+            }
+        }
+        Modal::AddBot(AddBotModal::Form(mut form)) => {
+            if key.code == KeyCode::Esc {
+                return;
+            }
+            if !form.submitting {
+                let agent_count = state.agents.len();
+                match key.code {
+                    KeyCode::Left => form.set_mode(AddBotMode::Create),
+                    KeyCode::Right => form.set_mode(AddBotMode::AddExisting),
+                    KeyCode::Tab | KeyCode::Down if form.mode == AddBotMode::Create => {
+                        form.active_field = form.active_field.next();
+                    }
+                    KeyCode::BackTab | KeyCode::Up if form.mode == AddBotMode::Create => {
+                        form.active_field = form.active_field.prev();
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if form.mode == AddBotMode::AddExisting => {
+                        form.move_existing(1, agent_count);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if form.mode == AddBotMode::AddExisting => {
+                        form.move_existing(-1, agent_count);
+                    }
+                    KeyCode::Char(' ')
+                        if form.mode == AddBotMode::Create
+                            && form.active_field == AddBotField::InvokePolicy =>
+                    {
+                        form.cycle_policy();
+                    }
+                    KeyCode::Backspace => {
+                        if let Some(value) = form.text_field_mut() {
+                            value.pop();
+                        }
+                    }
+                    KeyCode::Enter => match form.mode {
+                        AddBotMode::Create => match form.create_submission() {
+                            Ok(submission) => {
+                                form.submitting = true;
+                                form.error = None;
+                                spawn_create_agent(client.clone(), submission, tx.clone());
+                            }
+                            Err(err) => form.error = Some(err),
+                        },
+                        AddBotMode::AddExisting => {
+                            match form.add_existing(state.selected_channel(), &state.agents) {
+                                Ok(add) => {
+                                    form.submitting = true;
+                                    form.error = None;
+                                    spawn_add_existing_bot(client.clone(), add, tx.clone());
+                                }
+                                Err(err) => form.error = Some(err),
+                            }
+                        }
+                    },
+                    KeyCode::Char(c)
+                        if form.mode == AddBotMode::Create
+                            && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        if let Some(value) = form.text_field_mut() {
+                            value.push(c);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            state.modal = Some(Modal::AddBot(AddBotModal::Form(form)));
+        }
+        Modal::Invite(invite) => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Enter if matches!(invite, InviteModal::Link { .. }) => {}
+            KeyCode::Enter if matches!(invite, InviteModal::Failed { .. }) => {
+                open_invite(state, client, tx);
+            }
+            _ => state.modal = Some(Modal::Invite(invite)),
+        },
     }
 }
 
@@ -1304,6 +1422,13 @@ fn handle_paste_event(raw: &str, state: &mut AppState) {
                 CreateChannelField::Topic => c.topic.push_str(&single_line),
                 CreateChannelField::Private => {}
             },
+            Modal::AddBot(AddBotModal::Form(form))
+                if !form.submitting && form.mode == AddBotMode::Create =>
+            {
+                if let Some(value) = form.text_field_mut() {
+                    value.push_str(single_line.trim());
+                }
+            }
             Modal::PromptResolve(p) if !p.submitting && p.editing_comment => {
                 p.comment.push_str(&single_line);
             }
@@ -1894,6 +2019,85 @@ fn spawn_create_channel(
     });
 }
 
+fn open_invite(
+    state: &mut AppState,
+    client: &AltingClient,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+) {
+    state.modal = Some(Modal::Invite(InviteModal::Working));
+    spawn_create_invite(client.clone(), tx.clone());
+}
+
+fn spawn_create_agent(
+    client: AltingClient,
+    submission: BotCreateSubmission,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        match client.create_agent(&submission.request).await {
+            Ok(created) => {
+                let handle = created.agent.principal.handle.clone();
+                let token = created.token;
+                let webhook_error = if let Some(update) = submission.webhook_update() {
+                    match client.update_agent(&handle, &update).await {
+                        Ok(_) => None,
+                        Err(err) => Some(err.to_string()),
+                    }
+                } else {
+                    None
+                };
+                let _ = tx.send(BackendMsg::AgentCreated {
+                    handle,
+                    token,
+                    webhook_error,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(err.to_string(), true));
+            }
+        }
+    });
+}
+
+fn spawn_add_existing_bot(
+    client: AltingClient,
+    add: AddExistingBot,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        match client
+            .invite_member(&add.channel_ref, &add.principal_id)
+            .await
+        {
+            Ok(()) => {
+                let _ = tx.send(BackendMsg::AgentAdded);
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(err.to_string(), true));
+            }
+        }
+    });
+}
+
+fn spawn_create_invite(client: AltingClient, tx: mpsc::UnboundedSender<BackendMsg>) {
+    tokio::spawn(async move {
+        match client
+            .create_invite(&CreateInviteRequest {
+                max_uses: None,
+                expires_in_hours: None,
+            })
+            .await
+        {
+            Ok(created) => {
+                let _ = tx.send(BackendMsg::InviteCode(created.invite.code));
+            }
+            Err(err) => {
+                let _ = tx.send(BackendMsg::Toast(err.to_string(), true));
+            }
+        }
+    });
+}
+
 fn spawn_search(client: AltingClient, query: String, tx: mpsc::UnboundedSender<BackendMsg>) {
     tokio::spawn(async move {
         if let Ok(res) = client
@@ -2236,7 +2440,10 @@ mod tests {
         state.modal = Some(Modal::Help);
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
-        assert!(buffer_text(&term).contains("Alting TUI Shortcuts"));
+        let help = buffer_text(&term);
+        assert!(help.contains("Alting TUI Shortcuts"));
+        assert!(help.contains("Add a bot"));
+        assert!(help.contains("Invite a human"));
 
         state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal {
             query: "gen".to_string(),
@@ -2270,5 +2477,53 @@ mod tests {
         assert!(text.contains("INVITE_XYZ"));
         assert!(text.contains("connection timed out"));
         assert!(text.contains("Enter join"));
+    }
+
+    #[test]
+    fn tui_shows_bot_token_and_invite_link_until_dismissed() {
+        let mut state = sample_state();
+        state.modal = Some(Modal::AddBot(AddBotModal::show_token(
+            "deploy".to_string(),
+            "bot-token-once".to_string(),
+            Some(
+                "server returned 403 (forbidden): only the bot's owner can update its configuration"
+                    .to_string(),
+            ),
+        )));
+        let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let text = buffer_text(&term);
+        assert!(text.contains("bot-token-once"));
+        assert!(text.contains("Copy this now, it won't be shown again."));
+        assert!(text.contains("Webhook was not saved"));
+        assert!(text.contains("bot's owner"));
+
+        let form = AddBotForm {
+            error: Some(
+                "server returned 403 (forbidden): only human accounts can create bots".to_string(),
+            ),
+            ..AddBotForm::default()
+        };
+        state.modal = Some(Modal::AddBot(AddBotModal::Form(form)));
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let form_text = buffer_text(&term);
+        assert!(form_text.contains("only human"));
+        assert!(form_text.contains("create bots"));
+
+        state.modal = Some(Modal::Invite(InviteModal::from_code(
+            "https://alting.example.com",
+            "alt_inv_xyz",
+        )));
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let invite = buffer_text(&term);
+        assert!(invite.contains("https://alting.example.com/join/alt_inv_xyz"));
+        assert!(invite.contains("Copy this now, it won't be shown again."));
+
+        state.modal = Some(Modal::Invite(InviteModal::fail(
+            "server returned 403 (forbidden): only human accounts can create workspace invites",
+        )));
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let failed = buffer_text(&term);
+        assert!(failed.contains("workspace invites"));
     }
 }
