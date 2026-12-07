@@ -1,8 +1,6 @@
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use alting_protocol::ServerFrame;
-
 use crate::AppState;
 
 pub const DEFAULT_RELEASE_URL: &str = "https://github.com/jlugner/alting/releases/latest";
@@ -90,12 +88,6 @@ pub fn spawn(state: AppState) {
     });
 }
 
-pub fn client_release_frame(wants_push: bool, tag: &str) -> Option<ServerFrame> {
-    wants_push.then(|| ServerFrame::ClientReleaseAvailable {
-        tag: tag.to_string(),
-    })
-}
-
 async fn fetch_latest_tag(client: &reqwest::Client, url: &str) -> Option<String> {
     let response = client.get(url).send().await.ok()?;
     let location = response
@@ -167,16 +159,5 @@ mod tests {
             ReleaseNotice::Advertise("v0.1.12".to_string())
         );
         assert_eq!(cache.read().unwrap().as_deref(), Some("v0.1.12"));
-    }
-
-    #[test]
-    fn release_frame_goes_only_to_capable_connections() {
-        assert_eq!(client_release_frame(false, "v0.1.12"), None);
-        assert_eq!(
-            client_release_frame(true, "v0.1.12"),
-            Some(ServerFrame::ClientReleaseAvailable {
-                tag: "v0.1.12".to_string(),
-            })
-        );
     }
 }

@@ -571,11 +571,7 @@ impl AltingClient {
             .map_err(|_| ClientError::InvalidUrl(ws_url.to_string(), "ws scheme".to_string()))?;
 
         let (mut stream, _) = connect_async(ws_url.as_str()).await?;
-        let hello = serde_json::to_string(&ClientFrame::Hello {
-            token,
-            last_seq,
-            caps: vec![alting_protocol::CLIENT_RELEASE_PUSH.to_string()],
-        })?;
+        let hello = serde_json::to_string(&ClientFrame::Hello { token, last_seq })?;
         stream.send(WsMessage::Text(hello.into())).await?;
 
         Ok(WsConnection { stream })

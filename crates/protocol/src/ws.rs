@@ -3,12 +3,6 @@ use crate::models::WakeTrigger;
 use crate::rest::EventEnvelope;
 use serde::{Deserialize, Serialize};
 
-pub const CLIENT_RELEASE_PUSH: &str = "client_release_push";
-
-pub fn wants_client_release_push(caps: &[String]) -> bool {
-    caps.iter().any(|cap| cap == CLIENT_RELEASE_PUSH)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
@@ -16,8 +10,6 @@ pub enum ClientFrame {
         token: String,
         #[serde(default)]
         last_seq: i64,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        caps: Vec<String>,
     },
     Ping,
     SetActivity {
@@ -75,7 +67,6 @@ mod tests {
         let hello = ClientFrame::Hello {
             token: "alt_tok_test".to_string(),
             last_seq: 42,
-            caps: Vec::new(),
         };
         let encoded = serde_json::to_string(&hello).unwrap();
         let decoded: ClientFrame = serde_json::from_str(&encoded).unwrap();
@@ -142,38 +133,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hello_capability_round_trips_and_old_hello_still_parses() {
-        let old = serde_json::json!({
-            "type": "hello",
-            "token": "alt_tok_test",
-            "last_seq": 3,
-        });
-        let decoded: ClientFrame = serde_json::from_value(old).unwrap();
-        assert_eq!(
-            decoded,
-            ClientFrame::Hello {
-                token: "alt_tok_test".to_string(),
-                last_seq: 3,
-                caps: Vec::new(),
-            }
-        );
-        assert!(!wants_client_release_push(&[]));
-
-        let hello = ClientFrame::Hello {
-            token: "alt_tok_test".to_string(),
-            last_seq: 3,
-            caps: vec![CLIENT_RELEASE_PUSH.to_string()],
-        };
-        let encoded = serde_json::to_value(&hello).unwrap();
-        assert_eq!(encoded["caps"][0], CLIENT_RELEASE_PUSH);
-        let decoded: ClientFrame = serde_json::from_value(encoded).unwrap();
-        assert_eq!(decoded, hello);
-        match decoded {
-            ClientFrame::Hello { caps, .. } => assert!(wants_client_release_push(&caps)),
-            other => panic!("expected hello, got {other:?}"),
-        }
-    }
 }
 
 pub fn accepted_server_frame(frame: ServerFrame) -> Option<ServerFrame> {
