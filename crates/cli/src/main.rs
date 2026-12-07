@@ -16,15 +16,39 @@ use alting_protocol::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use config::{default_config_path, load_config, save_config, CliConfig};
+use std::io::{BufRead, IsTerminal};
 use std::path::PathBuf;
 
+const PASSWORD_HELP: &str =
+    "Password. Saved in shell history. Omit to prompt with no echo, or pass --password-stdin";
+const PASSWORD_STDIN_HELP: &str =
+    "Read one password line from stdin. Skips the confirmation prompt";
+
+#[derive(Debug, clap::Args)]
+struct PasswordArgs {
+    #[arg(long, help = PASSWORD_HELP)]
+    password: Option<String>,
+    #[arg(long, conflicts_with = "password", help = PASSWORD_STDIN_HELP)]
+    password_stdin: bool,
+}
+
+impl PasswordArgs {
+    fn resolve(&self, confirm: bool) -> Result<String, Box<dyn std::error::Error>> {
+        resolve_password(self.password.clone(), self.password_stdin, confirm)
+    }
+}
+
 #[derive(Debug, Parser)]
-#[command(name = "alting", about = "Alting CLI for humans and agents")]
+#[command(
+    name = "alting",
+    about = "Alting CLI for humans and agents",
+    version = env!("CARGO_PKG_VERSION")
+)]
 struct Cli {
-    #[arg(long, env = "ALTING_URL")]
+    #[arg(long, global = true, env = "ALTING_URL")]
     url: Option<String>,
 
-    #[arg(long, env = "ALTING_TOKEN")]
+    #[arg(long, global = true, env = "ALTING_TOKEN")]
     token: Option<String>,
 
     #[arg(long, env = "ALTING_CONFIG")]
@@ -44,8 +68,8 @@ enum Command {
     Bootstrap {
         #[arg(long)]
         username: String,
-        #[arg(long)]
-        password: String,
+        #[command(flatten)]
+        password: PasswordArgs,
         #[arg(long)]
         display_name: Option<String>,
         #[arg(long)]
@@ -62,8 +86,8 @@ enum Command {
         invite: String,
         #[arg(long)]
         username: String,
-        #[arg(long)]
-        password: String,
+        #[command(flatten)]
+        password: PasswordArgs,
         #[arg(long)]
         display_name: Option<String>,
         #[arg(long)]
@@ -73,8 +97,8 @@ enum Command {
     Login {
         #[arg(long)]
         username: String,
-        #[arg(long)]
-        password: String,
+        #[command(flatten)]
+        password: PasswordArgs,
     },
     /// Show the currently authenticated principal
     Me,
@@ -280,6 +304,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             display_name,
             email,
         } => {
+            let password = password.resolve(true)?;
             let res = client
                 .bootstrap_owner(&BootstrapOwnerRequest {
                     username: username.clone(),
@@ -320,6 +345,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             display_name,
             email,
         } => {
+            let password = password.resolve(true)?;
             let res = client
                 .register(&RegisterRequest {
                     invite_code: invite,
@@ -338,6 +364,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::Login { username, password } => {
+            let password = password.resolve(false)?;
             let res = client
                 .login(&LoginRequest {
                     username,
@@ -648,9 +675,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn strip_deleted_exe_suffix(path: PathBuf) -> PathBuf {
+    const SUFFIX: &str = " (deleted)";
+    if let Some(text) = path.to_str() {
+        if let Some(stripped) = text.strip_suffix(SUFFIX) {
+            return PathBuf::from(stripped);
+        }
+        return path;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        if let Some(stripped) = bytes.strip_suffix(SUFFIX.as_bytes()) {
+            return PathBuf::from(std::ffi::OsStr::from_bytes(stripped));
+        }
+    }
+    path
+}
+
 fn run_self_update_and_restart() -> Result<(), Box<dyn std::error::Error>> {
+    // install(1) unlinks the running binary. Resolve the on-disk path first.
+    // After that, /proc/self/exe ends in " (deleted)" and exec returns ENOENT.
+    let exe = strip_deleted_exe_suffix(std::env::current_exe()?);
     run_self_update(None, false)?;
-    let exe = std::env::current_exe()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
     {
@@ -716,4 +764,303 @@ fn save_auth(
     cfg.username = Some(username.to_string());
     cfg.token = Some(token.to_string());
     save_config(cfg_path, cfg)
+}
+
+fn resolve_password(
+    flag: Option<String>,
+    from_stdin: bool,
+    confirm: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if let Some(password) = flag {
+        return non_empty_password(password);
+    }
+    if from_stdin {
+        return read_password_line(&mut std::io::stdin().lock());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(
+            "no password given. Run in a terminal to be prompted, or pass --password-stdin".into(),
+        );
+    }
+    let password = non_empty_password(prompt_password_tty("Password: ")?)?;
+    if confirm {
+        let again = prompt_password_tty("Confirm password: ")?;
+        if again != password {
+            return Err("passwords do not match".into());
+        }
+    }
+    Ok(password)
+}
+
+fn prompt_password_tty(prompt: &str) -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let mut tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| {
+            std::io::Error::other(
+                "no password given. Run in a terminal to be prompted, or pass --password-stdin",
+            )
+        })?;
+    write!(tty, "{prompt}")?;
+    tty.flush()?;
+
+    let fd = tty.as_raw_fd();
+    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut hidden = orig;
+    hidden.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let _guard = EchoRestore { fd, orig };
+
+    let mut line = String::new();
+    std::io::BufReader::new(tty.try_clone()?).read_line(&mut line)?;
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    drop(_guard);
+    writeln!(tty)?;
+    Ok(line)
+}
+
+struct EchoRestore {
+    fd: i32,
+    orig: libc::termios,
+}
+
+impl Drop for EchoRestore {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+        }
+    }
+}
+
+fn non_empty_password(password: String) -> Result<String, Box<dyn std::error::Error>> {
+    if password.is_empty() {
+        Err("password must not be empty".into())
+    } else {
+        Ok(password)
+    }
+}
+
+fn read_password_line(reader: &mut impl BufRead) -> Result<String, Box<dyn std::error::Error>> {
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Err("no password on stdin".into());
+    }
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    non_empty_password(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{CommandFactory, Parser};
+
+    fn subcommand_long_help(name: &str) -> String {
+        let mut cmd = Cli::command();
+        let sub = cmd.find_subcommand_mut(name).unwrap();
+        let mut buf = Vec::new();
+        sub.write_long_help(&mut buf).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn url_and_token_parse_before_and_after_subcommand() {
+        let before = Cli::try_parse_from([
+            "alting",
+            "--url",
+            "http://127.0.0.1:9",
+            "--token",
+            "alt_tok_x",
+            "me",
+        ])
+        .unwrap();
+        assert_eq!(before.url.as_deref(), Some("http://127.0.0.1:9"));
+        assert_eq!(before.token.as_deref(), Some("alt_tok_x"));
+        assert!(matches!(before.command, Some(Command::Me)));
+
+        let after = Cli::try_parse_from([
+            "alting",
+            "bootstrap",
+            "--url",
+            "http://127.0.0.1:9",
+            "--token",
+            "alt_tok_y",
+            "--username",
+            "dev",
+        ])
+        .unwrap();
+        assert_eq!(after.url.as_deref(), Some("http://127.0.0.1:9"));
+        assert_eq!(after.token.as_deref(), Some("alt_tok_y"));
+        match after.command {
+            Some(Command::Bootstrap {
+                username, password, ..
+            }) => {
+                assert_eq!(username, "dev");
+                assert!(password.password.is_none());
+                assert!(!password.password_stdin);
+            }
+            other => panic!("expected bootstrap, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn password_flag_remains_optional_and_help_mentions_shell_history() {
+        for name in ["bootstrap", "login", "register"] {
+            let help = subcommand_long_help(name);
+            assert!(
+                help.contains("shell history"),
+                "{name} help missing shell history note:\n{help}"
+            );
+            assert!(
+                help.contains("--password-stdin"),
+                "{name} help missing --password-stdin:\n{help}"
+            );
+        }
+
+        let login = Cli::try_parse_from([
+            "alting",
+            "login",
+            "--username",
+            "dev",
+            "--password",
+            "secret",
+        ])
+        .unwrap();
+        match login.command {
+            Some(Command::Login { password, .. }) => {
+                assert_eq!(password.password.as_deref(), Some("secret"));
+            }
+            other => panic!("expected login, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn password_and_stdin_conflict() {
+        let err = Cli::try_parse_from([
+            "alting",
+            "login",
+            "--username",
+            "dev",
+            "--password",
+            "secret",
+            "--password-stdin",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn ui_bootstrap_url_still_parses_with_global_url() {
+        let cli = Cli::try_parse_from([
+            "alting",
+            "ui",
+            "act",
+            "bootstrap",
+            "--url",
+            "http://127.0.0.1:8080",
+            "--username",
+            "dev",
+            "--password",
+            "secret",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Some(Command::Ui(_))));
+    }
+
+    #[test]
+    fn read_password_line_strips_newline_and_rejects_empty() {
+        assert_eq!(read_password_line(&mut &b"secret\n"[..]).unwrap(), "secret");
+        assert_eq!(
+            read_password_line(&mut &b"secret\r\n"[..]).unwrap(),
+            "secret"
+        );
+        assert!(read_password_line(&mut &b"\n"[..]).is_err());
+        assert!(read_password_line(&mut &b""[..]).is_err());
+    }
+
+    #[test]
+    fn flag_password_is_used_as_given() {
+        assert_eq!(
+            resolve_password(Some("secret".into()), false, true).unwrap(),
+            "secret"
+        );
+        assert!(resolve_password(Some(String::new()), false, false).is_err());
+    }
+
+    #[test]
+    fn relaunch_path_drops_linux_deleted_suffix() {
+        let deleted = PathBuf::from("/home/dev/.local/bin/alting (deleted)");
+        assert_eq!(
+            strip_deleted_exe_suffix(deleted),
+            PathBuf::from("/home/dev/.local/bin/alting")
+        );
+    }
+
+    #[test]
+    fn relaunch_path_keeps_a_live_exe_path() {
+        let live = PathBuf::from("/home/dev/.local/bin/alting");
+        assert_eq!(strip_deleted_exe_suffix(live.clone()), live);
+    }
+
+    #[test]
+    fn relaunch_path_keeps_deleted_marker_inside_a_directory() {
+        let path = PathBuf::from("/tmp/alting (deleted)/alting");
+        assert_eq!(strip_deleted_exe_suffix(path.clone()), path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relaunch_path_drops_deleted_suffix_on_non_utf8_bytes() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut bytes = b"/tmp/alting".to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(b" (deleted)");
+        let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        let got = strip_deleted_exe_suffix(path);
+        assert_eq!(got.as_os_str().as_bytes(), b"/tmp/alting\xff");
+    }
+
+    #[test]
+    fn version_flag_prints_cargo_pkg_version() {
+        let err = Cli::try_parse_from(["alting", "--version"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert_eq!(
+            err.to_string(),
+            format!("alting {}\n", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn update_version_option_still_selects_a_release_tag() {
+        let cli = Cli::try_parse_from(["alting", "update", "--version", "v0.1.6"]).unwrap();
+        match cli.command {
+            Some(Command::Update {
+                version,
+                from_source,
+            }) => {
+                assert_eq!(version.as_deref(), Some("v0.1.6"));
+                assert!(!from_source);
+            }
+            other => panic!("expected update, got {other:?}"),
+        }
+    }
 }

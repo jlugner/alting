@@ -13,7 +13,8 @@ Onboarding and authentication let a workspace owner initialize a fresh server, s
 
 - Launch `AltingMac` with an empty data directory so the onboarding sheet opens automatically over the empty workspace window.
 - Click `+` (`⌘N`) in the left workspace rail to add another server using `Sign In`, `Bootstrap`, or `Join via Invite`.
-- Run `alting bootstrap`, `alting invite create`, `alting register`, `alting login`, and `alting me` in a terminal.
+- Run `alting bootstrap --url http://127.0.0.1:18080 --username dev` and enter the password at the prompt (no echo, then confirm). `alting login` and `alting register` do the same. `--password` still works and is saved in shell history. `--password-stdin` reads one line and skips confirmation. `--url` and `--token` work before or after the subcommand.
+- In `alting tui`, an unclaimed server shows **Create owner** and, after a failed sign-in, "This server has no owner yet." `GET /health` reports `"bootstrapped": false` until the first owner exists.
 
 ## Driving it with alting ui
 
@@ -39,5 +40,6 @@ Preconditions:
 
 ## Gotchas
 
-- `POST /api/v1/auth/bootstrap` only succeeds once on a fresh SQLite database; subsequent runs must use `login` or `verify-env.sh start --fresh`.
+- `POST /api/v1/auth/bootstrap` only succeeds once on a fresh SQLite database; subsequent runs must use `login` or `verify-env.sh start --fresh`. `GET /health` then reports `"bootstrapped": true` and nothing else about the accounts.
+- `alting join` opens the TUI. It has no password flag. The password is typed in the sign-in modal.
 - Always pass `--data-dir` to `alting ui launch` (and `--config` to `alting` during multi-user tests) to avoid polluting user config files.

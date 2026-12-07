@@ -60,7 +60,7 @@ async fn mcp_call(
 
 #[derive(Clone, Default)]
 struct WebhookCapture {
-    deliveries: Arc<Mutex<Vec<(Option<String>, String)>>>,
+    deliveries: Arc<Mutex<Vec<(Option<String>, Option<String>, String)>>>,
 }
 
 async fn webhook_sink(
@@ -72,24 +72,53 @@ async fn webhook_sink(
         .get("X-Alting-Signature")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let hub_sig = headers
+        .get("X-Hub-Signature-256")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let text = String::from_utf8_lossy(&body).to_string();
-    capture.deliveries.lock().await.push((sig, text));
+    capture.deliveries.lock().await.push((sig, hub_sig, text));
     StatusCode::OK
+}
+
+fn hmac_hex(secret: &str, payload: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(payload.as_bytes());
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn verify_hmac(secret: &str, body: &str, sig_header: &str) -> bool {
     let Some(hex_sig) = sig_header.strip_prefix("sha256=") else {
         return false;
     };
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
-    mac.update(body.as_bytes());
-    let expected = mac
-        .finalize()
-        .into_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    expected == hex_sig
+    hmac_hex(secret, body) == hex_sig
+}
+
+fn verify_hub_signature(secret: &str, body: &str, header: &str) -> bool {
+    let Some(rest) = header.strip_prefix("t=") else {
+        return false;
+    };
+    let Some((t, v1)) = rest.split_once(",v1=") else {
+        return false;
+    };
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(secs) = t.parse::<u64>() else {
+        return false;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if secs.abs_diff(now) > 120 {
+        return false;
+    }
+    hmac_hex(secret, &format!("{t}.{body}")) == v1
 }
 
 #[tokio::test]
@@ -462,16 +491,21 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
             "expected prompt_resolved and mention webhook deliveries, got {}",
             deliveries.len()
         );
-        for (sig, body_str) in deliveries.iter() {
+        for (sig, hub_sig, body_str) in deliveries.iter() {
             let sig_str = sig.as_deref().expect("X-Alting-Signature header");
+            let hub_sig_str = hub_sig.as_deref().expect("X-Hub-Signature-256 header");
             assert!(verify_hmac(webhook_secret, body_str, sig_str));
+            assert!(
+                verify_hub_signature(webhook_secret, body_str, hub_sig_str),
+                "X-Hub-Signature-256 {hub_sig_str}"
+            );
         }
         assert!(deliveries
             .iter()
-            .any(|(_, b)| b.contains("prompt_resolved")));
+            .any(|(_, _, b)| b.contains("prompt_resolved")));
         assert!(deliveries
             .iter()
-            .any(|(_, b)| b.contains("check prod health")));
+            .any(|(_, _, b)| b.contains("check prod health")));
     }
 
     // Owner @jesper mentions @owner-bot -> DOES wake with CallerTrustTier::Owner
