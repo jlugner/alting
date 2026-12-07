@@ -1,5 +1,6 @@
 mod bench;
 mod bridge;
+mod clipboard;
 mod config;
 mod invite_link;
 mod mcp_stdio;

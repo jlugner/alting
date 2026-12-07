@@ -1812,7 +1812,7 @@ fn draw_invite_modal(frame: &mut Frame, modal: &InviteModal, area: Rect) {
                     )),
                     Line::from(""),
                     Line::from(Span::styled(
-                        " Enter or Esc closes this.",
+                        " c copy  ·  Enter or Esc close",
                         Style::default().fg(FG_MUTED),
                     )),
                 ])

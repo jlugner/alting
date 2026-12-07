@@ -1600,6 +1600,15 @@ fn handle_modal_key(
             state.modal = Some(Modal::AddBot(AddBotModal::Form(form)));
         }
         Modal::Invite(invite) => match key.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                if let InviteModal::Link { url } = &invite {
+                    match crate::clipboard::write_osc52(url) {
+                        Ok(()) => state.set_toast("invite link copied", false),
+                        Err(_) => state.set_toast("could not copy invite link", true),
+                    }
+                }
+                state.modal = Some(Modal::Invite(invite));
+            }
             KeyCode::Esc | KeyCode::Char('q') => {}
             KeyCode::Enter if matches!(invite, InviteModal::Link { .. }) => {}
             KeyCode::Enter if matches!(invite, InviteModal::Failed { .. }) => {
@@ -2968,6 +2977,7 @@ mod tests {
         let invite = buffer_text(&term);
         assert!(invite.contains("https://alting.example.com/join/alt_inv_xyz"));
         assert!(invite.contains("Copy this now, it won't be shown again."));
+        assert!(invite.contains("c copy"));
 
         state.modal = Some(Modal::Invite(InviteModal::fail(
             "server returned 403 (forbidden): only human accounts can create workspace invites",
