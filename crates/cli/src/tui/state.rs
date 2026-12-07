@@ -215,6 +215,7 @@ impl ComposerState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthMode {
     SignIn,
+    CreateOwner,
     Register,
 }
 
@@ -225,6 +226,7 @@ pub enum LoginField {
     Username,
     DisplayName,
     Password,
+    ConfirmPassword,
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +237,8 @@ pub struct LoginModal {
     pub username: String,
     pub display_name: String,
     pub password: String,
+    pub confirm_password: String,
+    pub server_bootstrapped: Option<bool>,
     pub active_field: LoginField,
     pub submitting: bool,
     pub error: Option<String>,
@@ -256,6 +260,8 @@ impl LoginModal {
             username: default_user.unwrap_or_default(),
             display_name: String::new(),
             password: String::new(),
+            confirm_password: String::new(),
+            server_bootstrapped: None,
             active_field,
             submitting: false,
             error: None,
@@ -277,6 +283,8 @@ impl LoginModal {
             username: String::new(),
             display_name: String::new(),
             password: String::new(),
+            confirm_password: String::new(),
+            server_bootstrapped: None,
             active_field,
             submitting: false,
             error: None,
@@ -289,19 +297,76 @@ impl LoginModal {
         }
         self.mode = mode;
         self.error = None;
-        if mode == AuthMode::SignIn
-            && matches!(self.active_field, LoginField::InviteCode | LoginField::DisplayName)
-        {
-            self.active_field = LoginField::Username;
-        } else if mode == AuthMode::Register && self.invite_code.trim().is_empty() {
+        if mode == AuthMode::Register && self.invite_code.trim().is_empty() {
             self.active_field = LoginField::InviteCode;
+            return;
+        }
+        if !self.fields().contains(&self.active_field) {
+            self.active_field = LoginField::Username;
         }
     }
 
+    pub fn cycle_mode(&mut self, forward: bool) {
+        let order = [AuthMode::SignIn, AuthMode::CreateOwner, AuthMode::Register];
+        let idx = order
+            .iter()
+            .position(|mode| *mode == self.mode)
+            .unwrap_or(0);
+        let next = if forward {
+            order[(idx + 1) % order.len()]
+        } else {
+            order[(idx + order.len() - 1) % order.len()]
+        };
+        self.set_mode(next);
+    }
+
     pub fn toggle_mode(&mut self) {
+        self.cycle_mode(true);
+    }
+
+    pub fn submit_block(&self) -> Option<&'static str> {
         match self.mode {
-            AuthMode::SignIn => self.set_mode(AuthMode::Register),
-            AuthMode::Register => self.set_mode(AuthMode::SignIn),
+            AuthMode::SignIn => {
+                if self.url.trim().is_empty()
+                    || self.username.trim().is_empty()
+                    || self.password.is_empty()
+                {
+                    Some("Enter server URL, username, and password.")
+                } else {
+                    None
+                }
+            }
+            AuthMode::Register => {
+                if self.url.trim().is_empty()
+                    || self.invite_code.trim().is_empty()
+                    || self.username.trim().is_empty()
+                    || self.password.is_empty()
+                {
+                    Some("Enter server URL, invite code, username, and password.")
+                } else {
+                    None
+                }
+            }
+            AuthMode::CreateOwner => {
+                if self.url.trim().is_empty()
+                    || self.username.trim().is_empty()
+                    || self.password.is_empty()
+                {
+                    Some("Enter server URL, username, and password.")
+                } else if self.password != self.confirm_password {
+                    Some("Passwords do not match.")
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn sign_in_failure_message(&self, api_error: &str) -> String {
+        if self.mode == AuthMode::SignIn && self.server_bootstrapped == Some(false) {
+            "This server has no owner yet.".to_string()
+        } else {
+            api_error.to_string()
         }
     }
 
@@ -326,6 +391,13 @@ impl LoginModal {
     pub fn fields(&self) -> &'static [LoginField] {
         match self.mode {
             AuthMode::SignIn => &[LoginField::Url, LoginField::Username, LoginField::Password],
+            AuthMode::CreateOwner => &[
+                LoginField::Url,
+                LoginField::Username,
+                LoginField::DisplayName,
+                LoginField::Password,
+                LoginField::ConfirmPassword,
+            ],
             AuthMode::Register => &[
                 LoginField::Url,
                 LoginField::InviteCode,
@@ -361,6 +433,7 @@ impl LoginModal {
             LoginField::Username => &mut self.username,
             LoginField::DisplayName => &mut self.display_name,
             LoginField::Password => &mut self.password,
+            LoginField::ConfirmPassword => &mut self.confirm_password,
         }
     }
 }

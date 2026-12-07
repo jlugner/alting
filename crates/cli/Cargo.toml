@@ -16,6 +16,7 @@ clap.workspace = true
 crossterm.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
+libc = "0.2"
 ratatui.workspace = true
 reqwest.workspace = true
 serde.workspace = true
