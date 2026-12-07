@@ -107,6 +107,9 @@ struct ServerOnboardingSheet: View {
         .padding(20)
         .frame(width: 420)
         .background(AltingTheme.sheetBackground)
+        .task {
+            await suggestBootstrapIfUnclaimed()
+        }
     }
 
     private var submitLabel: String {
@@ -179,8 +182,21 @@ struct ServerOnboardingSheet: View {
                 dismiss()
             } catch {
                 errorMessage = AltingFormatters.errorMessage(error)
+                if mode == .signIn, await appModel.serverNeedsOwner(url: cleanUrl) == true {
+                    errorMessage = "This server has no owner yet; create one"
+                    mode = .bootstrap
+                }
             }
             isSubmitting = false
         }
+    }
+
+    private func suggestBootstrapIfUnclaimed() async {
+        guard mode == .signIn else { return }
+        guard username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard await appModel.serverNeedsOwner(url: serverUrl) == true else { return }
+        guard mode == .signIn else { return }
+        guard username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        mode = .bootstrap
     }
 }

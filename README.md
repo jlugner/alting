@@ -29,7 +29,7 @@ alting join https://<your-alting-server>/join/<INVITE_CODE>
 alting --url https://<your-alting-server> tui
 ```
 
-On first launch without a saved token, `alting tui` opens a built-in **Sign In / Join with Invite** modal and saves credentials to `~/.config/alting/config.toml` (so subsequent runs only need `alting` or `alting tui`).
+On first launch without a saved token, `alting tui` opens a **Sign In / Create owner / Join with Invite** modal and saves credentials to `~/.config/alting/config.toml` (so subsequent runs only need `alting` or `alting tui`).
 
 ### macOS (`Alting.app` + CLI / TUI)
 
@@ -64,6 +64,28 @@ Starts directly in the composer so you can type immediately. Press `Esc` for Vim
 | `q` / `Ctrl+C` | Quit |
 
 ---
+
+## Claim a fresh server
+
+The first account on a server is the owner. `alting bootstrap` asks for the password with no echo, then asks you to type it again.
+
+```bash
+alting bootstrap --url http://127.0.0.1:8080 --username ada
+```
+
+`--url` and `--token` work before or after the subcommand. A script can pass the password on stdin.
+
+```bash
+printf '%s\n' "$PASSWORD" | alting bootstrap --url http://127.0.0.1:8080 --username ada --password-stdin
+```
+
+`--password` still works. The shell stores that value in its history.
+
+`GET /health` includes `"bootstrapped": false` until an owner exists. The TUI sign-in screen reads that field and offers **Create owner**. Signing in on an unclaimed server shows `This server has no owner yet; create one`.
+
+The macOS and iOS connect sheets already include a bootstrap tab. A failed sign-in on an unclaimed server shows the same sentence and selects that tab.
+
+`alting login` and `alting register` use the same password flags. Login asks once. Register asks you to confirm when you type the password at the prompt.
 
 ## Self-Hosting (`alting-server`)
 
