@@ -66,3 +66,71 @@ jobs:
             gh release create "$RELEASE_TAG" --title "Alting $RELEASE_TAG" --generate-notes
           fi
           gh release upload "$RELEASE_TAG" dist/*.tar.gz --clobber
+
+  build-macos-app:
+    name: Build Alting.app (arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require an arm64 runner
+        run: test "$(uname -m)" = "arm64"
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-macos-app-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build Alting.app
+        run: cargo run --locked -p xtask --release -- build-mac-app --release
+
+      - name: Zip Alting.app
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(
+            awk '
+              $0 == "[workspace.package]" { in_ws = 1; next }
+              in_ws && $0 ~ /^\[/ { in_ws = 0 }
+              in_ws && $1 == "version" {
+                gsub(/"/, "", $3)
+                print $3
+                exit
+              }
+            ' Cargo.toml
+          )"
+          test -n "$version"
+          test -d target/Alting.app
+          mkdir -p dist
+          zip_name="Alting-${version}-macos.zip"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent \
+            target/Alting.app "dist/${zip_name}"
+          rm -rf /tmp/alting-zip-check
+          mkdir -p /tmp/alting-zip-check
+          /usr/bin/ditto -xk "dist/${zip_name}" /tmp/alting-zip-check
+          test -d /tmp/alting-zip-check/Alting.app
+          test -f /tmp/alting-zip-check/Alting.app/Contents/MacOS/AltingMac
+          echo "Packaged dist/${zip_name}"
+
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --title "Alting $RELEASE_TAG" --generate-notes
+          fi
+          gh release upload "$RELEASE_TAG" dist/*.zip --clobber
