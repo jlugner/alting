@@ -17,6 +17,8 @@ pub enum ClientFrame {
         thread_root_id: Option<MessageId>,
         status: Option<String>,
     },
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
