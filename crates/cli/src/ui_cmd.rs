@@ -1,5 +1,6 @@
 mod ios_sim;
 
+use crate::password::{password_input, resolve_password};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -134,8 +135,12 @@ pub enum UiActCommand {
         url: String,
         #[arg(long)]
         username: String,
+        /// Password (this value lands in shell history; omit it to be prompted)
+        #[arg(long, conflicts_with = "password_stdin")]
+        password: Option<String>,
+        /// Read the password from the first line of stdin
         #[arg(long)]
-        password: String,
+        password_stdin: bool,
         #[arg(long)]
         display_name: Option<String>,
     },
@@ -145,8 +150,12 @@ pub enum UiActCommand {
         url: String,
         #[arg(long)]
         username: String,
+        /// Password (this value lands in shell history; omit it to be prompted)
+        #[arg(long, conflicts_with = "password_stdin")]
+        password: Option<String>,
+        /// Read the password from the first line of stdin
         #[arg(long)]
-        password: String,
+        password_stdin: bool,
     },
     /// Select a workspace by id
     SelectWorkspace { id: String },
@@ -305,20 +314,22 @@ pub fn build_action_json(cmd: &UiActCommand) -> Result<Value, Box<dyn std::error
             username,
             password,
             display_name,
+            ..
         } => UiActionPayload::Bootstrap {
             url: url.clone(),
             username: username.clone(),
-            password: password.clone(),
+            password: password.clone().ok_or("missing password")?,
             display_name: display_name.clone(),
         },
         UiActCommand::Login {
             url,
             username,
             password,
+            ..
         } => UiActionPayload::Login {
             url: url.clone(),
             username: username.clone(),
-            password: password.clone(),
+            password: password.clone().ok_or("missing password")?,
         },
         UiActCommand::SelectWorkspace { id } => {
             UiActionPayload::SelectWorkspace { id: id.clone() }
@@ -471,7 +482,8 @@ pub async fn run_ui_command(args: UiArgs) -> Result<(), Box<dyn std::error::Erro
             let resp = client.post(format!("{base_url}/ui/perf")).send().await?;
             print_json_response(resp).await?;
         }
-        UiCommand::Act { action } => {
+        UiCommand::Act { mut action } => {
+            resolve_action_password(&mut action)?;
             let body = build_action_json(&action)?;
             let resp = client
                 .post(format!("{base_url}/ui/act"))
@@ -482,6 +494,27 @@ pub async fn run_ui_command(args: UiArgs) -> Result<(), Box<dyn std::error::Erro
         }
     }
 
+    Ok(())
+}
+
+fn resolve_action_password(action: &mut UiActCommand) -> Result<(), String> {
+    let (password, password_stdin, confirm) = match action {
+        UiActCommand::Bootstrap {
+            password,
+            password_stdin,
+            ..
+        } => (password, *password_stdin, true),
+        UiActCommand::Login {
+            password,
+            password_stdin,
+            ..
+        } => (password, *password_stdin, false),
+        _ => return Ok(()),
+    };
+    *password = Some(resolve_password(
+        password_input(password.take(), password_stdin),
+        confirm,
+    )?);
     Ok(())
 }
 
@@ -613,7 +646,8 @@ mod tests {
         let bootstrap = build_action_json(&UiActCommand::Bootstrap {
             url: "http://127.0.0.1:8080".into(),
             username: "jesper".into(),
-            password: "secret".into(),
+            password: Some("secret".into()),
+            password_stdin: false,
             display_name: Some("Jesper".into()),
         })
         .unwrap();
