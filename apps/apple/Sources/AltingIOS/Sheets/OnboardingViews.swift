@@ -305,6 +305,7 @@ struct ServerConnectForm: View {
             } catch {
                 if submittedMode == .signIn, await serverHasNoOwner(cleanUrl) {
                     errorMessage = "This server has no owner yet. Create one."
+                    mode = .bootstrap
                 } else {
                     errorMessage = AltingFormatters.errorMessage(error)
                 }

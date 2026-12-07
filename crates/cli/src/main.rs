@@ -788,6 +788,42 @@ mod cli_tests {
     }
 
     #[test]
+    fn ui_act_bootstrap_keeps_its_own_url() {
+        let cli = parse(&[
+            "alting",
+            "ui",
+            "act",
+            "bootstrap",
+            "--url",
+            "http://127.0.0.1:9",
+            "--username",
+            "u",
+            "--password",
+            "secret",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Ui(ui)) => match ui.command {
+                ui_cmd::UiCommand::Act { action } => match action {
+                    ui_cmd::UiActCommand::Bootstrap {
+                        url,
+                        username,
+                        password,
+                        ..
+                    } => {
+                        assert_eq!(url, "http://127.0.0.1:9");
+                        assert_eq!(username, "u");
+                        assert_eq!(password.password.as_deref(), Some("secret"));
+                    }
+                    other => panic!("unexpected act command: {other:?}"),
+                },
+                other => panic!("unexpected ui command: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
     fn bootstrap_help_warns_about_shell_history() {
         let err = parse(&["alting", "bootstrap", "--help"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);

@@ -90,7 +90,7 @@ The CLI asks for the password twice and does not echo it. `--url` works before o
 
 The TUI sign-in screen has a **Create owner** tab. If you sign in to a server that has no owner, the TUI shows `This server has no owner yet. Create one.` and switches to that tab.
 
-The macOS and iOS connect sheets already have a bootstrap tab (**Bootstrap** on macOS, **New Server** on iOS). Signing in to a server that has no owner shows the same message.
+The macOS and iOS connect sheets already have a bootstrap tab (**Bootstrap** on macOS, **New Server** on iOS). Signing in to a server that has no owner shows the same message and selects that tab.
 
 Expose privately to your devices over Tailscale HTTPS with:
 
