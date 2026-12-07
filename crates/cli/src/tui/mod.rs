@@ -2217,6 +2217,138 @@ mod tests {
         assert!(!state.is_compact && state.sidebar_visible);
     }
 
+    fn envelope(
+        event_type: &str,
+        actor: &PrincipalId,
+        payload: serde_json::Value,
+    ) -> EventEnvelope {
+        EventEnvelope {
+            seq: 10,
+            event_type: event_type.to_string(),
+            channel_id: None,
+            thread_root_id: None,
+            actor_id: actor.clone(),
+            payload,
+            created_at: 1_796_500_100_000,
+        }
+    }
+
+    #[test]
+    fn live_directory_events_update_the_sidebar() {
+        let mut state = sample_state();
+        let me = state.me.clone().unwrap();
+
+        let bob = PrincipalView {
+            id: PrincipalId::new_human(),
+            kind: PrincipalKind::Human,
+            handle: "bob".to_string(),
+            display_name: "Bob".to_string(),
+            avatar_url: None,
+            bio: String::new(),
+            owner_human_id: None,
+            created_at: 1_796_500_100_000,
+        };
+        state.apply_event(envelope(
+            "principal.created",
+            &me.id,
+            serde_json::to_value(&bob).unwrap(),
+        ));
+
+        let orbit_principal = PrincipalView {
+            id: PrincipalId::new_agent(),
+            kind: PrincipalKind::Agent,
+            handle: "orbit".to_string(),
+            display_name: "Orbit".to_string(),
+            avatar_url: None,
+            bio: "navigator".to_string(),
+            owner_human_id: Some(me.id.clone()),
+            created_at: 1_796_500_100_000,
+        };
+        let orbit = AgentConfigView {
+            principal: orbit_principal,
+            owner_human_id: me.id.clone(),
+            description: "navigator".to_string(),
+            read_scope: AgentReadScope::AllPublic,
+            invoke_policy: AgentInvokePolicy::Everyone,
+            max_auto_turns: 4,
+            is_active: true,
+        };
+        let agent_event = envelope(
+            "agent.created",
+            &me.id,
+            serde_json::to_value(&orbit).unwrap(),
+        );
+        state.apply_event(agent_event.clone());
+        state.apply_event(agent_event);
+
+        let ops = ChannelView {
+            id: ChannelId::new(),
+            kind: ChannelKind::Private,
+            name: Some("ops".to_string()),
+            topic: "Ops".to_string(),
+            description: String::new(),
+            is_archived: false,
+            is_member: true,
+            created_by: me.id.clone(),
+            created_at: 1_796_500_100_000,
+        };
+        state.apply_event(EventEnvelope {
+            seq: 11,
+            event_type: "channel.member_joined".to_string(),
+            channel_id: Some(ops.id.clone()),
+            thread_root_id: None,
+            actor_id: me.id.clone(),
+            payload: serde_json::json!({
+                "channel_id": ops.id,
+                "principal_id": me.id,
+                "channel": ops,
+            }),
+            created_at: 1_796_500_100_000,
+        });
+
+        let dm = ChannelView {
+            id: ChannelId::new(),
+            kind: ChannelKind::Dm,
+            name: Some(format!("@{}", me.handle)),
+            topic: String::new(),
+            description: String::new(),
+            is_archived: false,
+            is_member: true,
+            created_by: bob.id.clone(),
+            created_at: 1_796_500_100_000,
+        };
+        state.apply_event(envelope(
+            "channel.created",
+            &bob.id,
+            serde_json::to_value(&dm).unwrap(),
+        ));
+
+        let labels: Vec<String> = state.sidebar_entries().into_iter().map(|e| e.label()).collect();
+        assert!(
+            labels.iter().any(|label| label == "@bob"),
+            "registered human missing from sidebar: {labels:?}"
+        );
+        assert_eq!(
+            labels.iter().filter(|label| *label == "@orbit").count(),
+            1,
+            "new bot missing or duplicated: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|label| label == "ops"),
+            "invited channel missing from sidebar: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|label| label == &format!("@{}", me.handle)),
+            "DM named for the viewer must show the other person: {labels:?}"
+        );
+        let dm_entry = state
+            .sidebar_entries()
+            .into_iter()
+            .find(|entry| entry.label() == "@bob" && entry.channel_id().is_some())
+            .expect("DM with bob");
+        assert_eq!(dm_entry.channel_id(), Some(&dm.id));
+    }
+
     #[test]
     fn composer_mention_detection_and_completion() {
         let mut state = sample_state();
