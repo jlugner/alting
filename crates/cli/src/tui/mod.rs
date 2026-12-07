@@ -3050,12 +3050,20 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let empty = buffer_text(&term);
-        assert!(empty.contains("██  ╲"));
+        assert!(empty.contains("██     ▀"));
         assert!(empty.contains("No messages yet"));
 
-        let mut short = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let mut normal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        normal.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let fitted = buffer_text(&normal);
+        assert!(fitted.contains("██     ▀"));
+        assert!(fitted.contains("No messages yet"));
+
+        let mut short = Terminal::new(TestBackend::new(100, 19)).unwrap();
         short.draw(|f| ui::draw(f, &mut state)).unwrap();
-        assert!(!buffer_text(&short).contains("██  ╲"));
+        let hidden = buffer_text(&short);
+        assert!(!hidden.contains("██     ▀"));
+        assert!(hidden.contains("No messages yet"));
 
         state.modal = Some(Modal::Login(LoginModal::new(
             "http://127.0.0.1:8080".into(),
@@ -3064,7 +3072,7 @@ mod tests {
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let sign_in = buffer_text(&term);
         assert!(sign_in.contains("Sign in to Alting"));
-        assert!(sign_in.contains("██  ╲"));
+        assert!(sign_in.contains("██     ▀"));
     }
 
     #[test]

@@ -466,9 +466,10 @@ fn draw_channel_header(frame: &mut Frame, state: &AppState, area: Rect) {
 
 fn draw_timeline(frame: &mut Frame, state: &AppState, area: Rect) {
     if state.messages.is_empty() {
+        let logo_block = self_update::LOGO.len() as u16 + 2;
         let show_logo = self_update::logo_fits(state.terminal_width, state.terminal_height)
-            && area.width >= 16
-            && area.height >= 12;
+            && area.width as usize >= self_update::logo_width()
+            && area.height >= logo_block;
         if show_logo {
             let mut lines = logo_lines(0, false, area.width);
             lines.push(Line::from(""));
@@ -1134,17 +1135,16 @@ fn draw_footer(frame: &mut Frame, state: &AppState, area: Rect) {
 fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
     match modal {
         Modal::Login(form) => {
-            let show_logo = self_update::logo_fits(area.width, area.height);
-            let logo_rows = if show_logo {
-                self_update::LOGO.len() as u16
-            } else {
-                0
-            };
-            let modal_w = 72u16.min(area.width.saturating_sub(4)).max(36);
-            let modal_h = match form.mode {
+            let base_h = match form.mode {
                 AuthMode::SignIn => 15,
                 AuthMode::CreateOwner | AuthMode::Register => 19,
-            } + logo_rows;
+            };
+            let logo_rows = self_update::LOGO.len() as u16;
+            let show_logo = self_update::logo_fits(area.width, area.height)
+                && area.height.saturating_sub(2) >= base_h + logo_rows;
+            let logo_rows = if show_logo { logo_rows } else { 0 };
+            let modal_w = 72u16.min(area.width.saturating_sub(4)).max(36);
+            let modal_h = base_h + logo_rows;
             let rect = centered_rect(modal_w, modal_h, area);
             frame.render_widget(Clear, rect);
             let title = match form.mode {

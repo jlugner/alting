@@ -4,13 +4,14 @@ use unicode_width::UnicodeWidthStr;
 
 #[rustfmt::skip]
 pub const LOGO: &[&str] = &[
-    "██╲",
-    "██ ╲",
-    "██  ╲",
+    "██▄",
+    "██ ▀▄",
+    "██   ▀▄",
+    "██▄    ▀",
+    "██ ▀▄",
+    "██   ▀▄",
+    "██     ▀",
     "██",
-    "██╲",
-    "██ ╲",
-    "██  ╲",
     "██",
 ];
 
@@ -61,7 +62,7 @@ pub struct UpdateSession {
 }
 
 pub fn logo_fits(width: u16, height: u16) -> bool {
-    width >= 40 && height >= 28
+    width >= 40 && height >= 20
 }
 
 pub fn logo_width() -> usize {
@@ -289,22 +290,20 @@ mod tests {
 
     #[test]
     fn logo_is_ansuz_and_hides_on_a_short_terminal() {
-        assert!((6..=8).contains(&LOGO.len()));
+        assert_eq!(LOGO.len(), 9);
         assert!(logo_width() <= 12);
-        assert!(LOGO[0].contains('╲'));
-        assert!(!LOGO.last().unwrap().contains('╲'));
-        let branches: Vec<usize> = LOGO.iter().filter_map(|line| line.find('╲')).collect();
-        assert_eq!(branches.len(), 6);
-        assert_eq!(&branches[..3], &branches[3..]);
-        assert!(branches[0] < branches[1] && branches[1] < branches[2]);
+        assert_eq!(LOGO[3].width(), LOGO[6].width());
+        assert!(LOGO[0].starts_with("██"));
+        assert!(LOGO[3].starts_with("██▄"));
+        assert_eq!(LOGO.last().copied(), Some("██"));
         assert_eq!(AMBER, (232, 170, 80));
         assert!(supports_truecolor(Some("truecolor")));
         assert!(supports_truecolor(Some(" 24bit ")));
         assert!(!supports_truecolor(Some("256color")));
         assert!(!supports_truecolor(None));
-        assert!(logo_fits(40, 28));
-        assert!(!logo_fits(39, 28));
-        assert!(!logo_fits(80, 27));
+        assert!(logo_fits(40, 20));
+        assert!(!logo_fits(39, 20));
+        assert!(!logo_fits(80, 19));
     }
 
     #[test]
