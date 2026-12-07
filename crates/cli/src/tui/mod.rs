@@ -109,7 +109,10 @@ enum BackendMsg {
     Toast(String, bool),
     UpdateAvailable(Option<String>),
     UpdateLine(String),
-    UpdateFinished { ok: bool, detail: String },
+    UpdateFinished {
+        ok: bool,
+        detail: String,
+    },
 }
 
 struct TerminalGuard {
@@ -494,6 +497,37 @@ fn handle_backend_msg(
     let _ = (cfg_path, cfg);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeySurface {
+    Navigate,
+    Composer,
+    LoginField,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CtrlU {
+    Update,
+    KillLineToStart,
+    ClearField,
+}
+
+fn is_ctrl_u(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('u') | KeyCode::Char('U'))
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+fn ctrl_u_action(surface: KeySurface, update_available: bool) -> CtrlU {
+    if update_available || surface == KeySurface::Navigate {
+        CtrlU::Update
+    } else {
+        match surface {
+            KeySurface::Composer => CtrlU::KillLineToStart,
+            KeySurface::LoginField => CtrlU::ClearField,
+            KeySurface::Navigate => CtrlU::Update,
+        }
+    }
+}
+
 fn request_in_app_update(state: &mut AppState, tx: &mpsc::UnboundedSender<BackendMsg>) {
     if state
         .update
@@ -776,8 +810,15 @@ fn handle_composer_key(
         KeyCode::Right => state.active_composer_mut().move_right(),
         KeyCode::Home => state.active_composer_mut().move_home(),
         KeyCode::End => state.active_composer_mut().move_end(),
-        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            state.active_composer_mut().kill_to_start();
+        KeyCode::Char('u') | KeyCode::Char('U')
+            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            match ctrl_u_action(KeySurface::Composer, state.available_update.is_some()) {
+                CtrlU::Update => request_in_app_update(state, tx),
+                CtrlU::KillLineToStart | CtrlU::ClearField => {
+                    state.active_composer_mut().kill_to_start();
+                }
+            }
         }
         KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             state.active_composer_mut().move_home();
@@ -804,6 +845,11 @@ fn handle_sidebar_key(
     let entries = state.sidebar_entries();
     match key.code {
         KeyCode::Char('q') => state.should_quit = true,
+        KeyCode::Char('u') | KeyCode::Char('U')
+            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            request_in_app_update(state, tx);
+        }
         KeyCode::Char('U') => request_in_app_update(state, tx),
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
         KeyCode::Char('/') => {
@@ -853,6 +899,11 @@ fn handle_timeline_key(
 ) {
     match key.code {
         KeyCode::Char('q') => state.should_quit = true,
+        KeyCode::Char('u') | KeyCode::Char('U')
+            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            request_in_app_update(state, tx);
+        }
         KeyCode::Char('U') => request_in_app_update(state, tx),
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
         KeyCode::Char('/') => {
@@ -955,6 +1006,11 @@ fn handle_inspector_key(
 ) {
     match key.code {
         KeyCode::Char('q') => state.should_quit = true,
+        KeyCode::Char('u') | KeyCode::Char('U')
+            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            request_in_app_update(state, tx);
+        }
         KeyCode::Char('U') => request_in_app_update(state, tx),
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
         KeyCode::Char('h') | KeyCode::Left => {
@@ -1203,12 +1259,7 @@ fn handle_modal_key(
                 .update
                 .as_ref()
                 .is_some_and(|session| session.is_failed());
-            if failed
-                && matches!(
-                    key.code,
-                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter
-                )
-            {
+            if failed && matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
                 state.update = None;
             } else {
                 state.modal = Some(Modal::Update);
@@ -1239,8 +1290,21 @@ fn handle_modal_key(
                         }
                     }
                     KeyCode::BackTab | KeyCode::Up => form.prev_field(),
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        form.active_value_mut().clear();
+                    KeyCode::Char('u') | KeyCode::Char('U')
+                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        match ctrl_u_action(
+                            KeySurface::LoginField,
+                            state.available_update.is_some(),
+                        ) {
+                            CtrlU::Update => {
+                                request_in_app_update(state, tx);
+                                return;
+                            }
+                            CtrlU::ClearField | CtrlU::KillLineToStart => {
+                                form.active_value_mut().clear();
+                            }
+                        }
                     }
                     KeyCode::Backspace => {
                         form.active_value_mut().pop();
@@ -2862,6 +2926,41 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_u_updates_when_a_release_is_available_and_keeps_line_edits_otherwise() {
+        assert_eq!(
+            super::ctrl_u_action(KeySurface::Navigate, false),
+            CtrlU::Update
+        );
+        assert_eq!(
+            super::ctrl_u_action(KeySurface::Navigate, true),
+            CtrlU::Update
+        );
+        assert_eq!(
+            super::ctrl_u_action(KeySurface::Composer, false),
+            CtrlU::KillLineToStart
+        );
+        assert_eq!(
+            super::ctrl_u_action(KeySurface::Composer, true),
+            CtrlU::Update
+        );
+        assert_eq!(
+            super::ctrl_u_action(KeySurface::LoginField, false),
+            CtrlU::ClearField
+        );
+        assert_eq!(
+            super::ctrl_u_action(KeySurface::LoginField, true),
+            CtrlU::Update
+        );
+
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let ctrl_shift_u = KeyEvent::new(KeyCode::Char('U'), KeyModifiers::CONTROL);
+        let plain_u = KeyEvent::new(KeyCode::Char('U'), KeyModifiers::NONE);
+        assert!(super::is_ctrl_u(&ctrl_u));
+        assert!(super::is_ctrl_u(&ctrl_shift_u));
+        assert!(!super::is_ctrl_u(&plain_u));
+    }
+
+    #[test]
     fn composer_mention_detection_and_completion() {
         let mut state = sample_state();
         state.composer.set_text("hello @ag");
@@ -2882,6 +2981,7 @@ mod tests {
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let help = buffer_text(&term);
         assert!(help.contains("Alting TUI Shortcuts"));
+        assert!(help.contains("ctrl+u / U"));
         assert!(help.contains("Add a bot"));
         assert!(help.contains("Invite a human"));
 
@@ -2925,17 +3025,17 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let current = buffer_text(&term);
-        assert!(!current.contains("available, press U"));
+        assert!(!current.contains("ctrl+u: update"));
 
         state.available_update = Some("v0.1.9".to_string());
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
-        assert!(buffer_text(&term).contains("update v0.1.9 available, press U"));
+        assert!(buffer_text(&term).contains("ctrl+u: update v0.1.9"));
 
         state.set_toast("Signed in", false);
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let toast = buffer_text(&term);
         assert!(toast.contains("Signed in"));
-        assert!(!toast.contains("available, press U"));
+        assert!(!toast.contains("ctrl+u: update"));
     }
 
     #[test]

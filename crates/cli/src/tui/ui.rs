@@ -1562,7 +1562,7 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
                 ("  c", "Create new channel"),
                 ("  b", "Add a bot"),
                 ("  n", "Invite a human"),
-                ("  U", "Update alting"),
+                ("  ctrl+u / U", "Update alting"),
                 ("", ""),
                 ("  Esc / ?", "Close help"),
             ];

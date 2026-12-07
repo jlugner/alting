@@ -17,7 +17,7 @@ pub fn checks_disabled(value: Option<&str>) -> bool {
 }
 
 pub fn update_available_hint(tag: &str) -> String {
-    format!("update {tag} available, press U")
+    format!("ctrl+u: update {tag}")
 }
 
 pub fn newer_release_tag(current: &str, latest_tag: &str) -> Option<String> {
@@ -273,9 +273,6 @@ mod tests {
 
     #[test]
     fn hint_names_the_tag_and_the_update_key() {
-        assert_eq!(
-            update_available_hint("v0.1.9"),
-            "update v0.1.9 available, press U"
-        );
+        assert_eq!(update_available_hint("v0.1.9"), "ctrl+u: update v0.1.9");
     }
 }
