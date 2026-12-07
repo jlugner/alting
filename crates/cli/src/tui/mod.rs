@@ -25,8 +25,9 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use state::{
     channel_display_name, AddBotField, AddBotForm, AddBotModal, AddBotMode, AddExistingBot,
     AppState, AuthMode, BotCreateSubmission, ConnectionState, CreateChannelField,
-    CreateChannelModal, FocusPane, InspectorKind, InviteModal, LoginField, LoginModal, Modal,
-    PromptResolveModal, QuickItem, QuickSwitcherModal, SidebarEntry, QUICK_EMOJIS,
+    CreateChannelModal, DirectorySnapshot, FocusPane, InspectorKind, InviteModal, LoginField,
+    LoginModal, Modal, PromptResolveModal, QuickItem, QuickSwitcherModal, SidebarEntry,
+    QUICK_EMOJIS,
 };
 use std::collections::HashSet;
 use std::io;
@@ -100,6 +101,7 @@ enum BackendMsg {
         status: Option<String>,
     },
     WsResyncNeeded,
+    DirectorySnapshot(DirectorySnapshot),
     AgentCreated {
         handle: String,
         token: String,
@@ -464,6 +466,10 @@ fn handle_backend_msg(
             if let Some(ch_id) = state.selected_channel_id.clone() {
                 spawn_load_channel(client.clone(), ch_id, tx.clone());
             }
+        }
+        BackendMsg::DirectorySnapshot(snapshot) => {
+            state.merge_directory(snapshot);
+            state.sync_sidebar_index_to_channel();
         }
         BackendMsg::AgentCreated {
             handle,
@@ -2023,6 +2029,42 @@ fn spawn_bootstrap(client: AltingClient, tx: mpsc::UnboundedSender<BackendMsg>) 
     });
 }
 
+struct WelcomeFollowUp {
+    last_seq: i64,
+    resync_directory: bool,
+}
+
+fn follow_up_welcome(last_seq: i64, _head_seq: i64) -> WelcomeFollowUp {
+    WelcomeFollowUp {
+        last_seq,
+        resync_directory: true,
+    }
+}
+
+fn spawn_directory_sync(client: AltingClient, tx: mpsc::UnboundedSender<BackendMsg>) {
+    tokio::spawn(async move {
+        let channels = client
+            .list_channels()
+            .await
+            .ok()
+            .map(|listed| listed.channels);
+        let agents = client.list_agents().await.ok().map(|listed| listed.agents);
+        let principals = client
+            .list_principals()
+            .await
+            .ok()
+            .map(|listed| listed.principals);
+        if channels.is_none() && agents.is_none() && principals.is_none() {
+            return;
+        }
+        let _ = tx.send(BackendMsg::DirectorySnapshot(DirectorySnapshot {
+            channels,
+            agents,
+            principals,
+        }));
+    });
+}
+
 fn spawn_ws_loop(
     client: AltingClient,
     tx: mpsc::UnboundedSender<BackendMsg>,
@@ -2059,7 +2101,11 @@ fn spawn_ws_loop(
                                         client_release,
                                         ..
                                     })) => {
-                                        last_seq = last_seq.max(head_seq);
+                                        let follow = follow_up_welcome(last_seq, head_seq);
+                                        last_seq = follow.last_seq;
+                                        if follow.resync_directory {
+                                            spawn_directory_sync(client.clone(), tx.clone());
+                                        }
                                         let hint = crate::update_check::hint_from_announced_release(
                                             env!("CARGO_PKG_VERSION"),
                                             client_release.as_deref(),
@@ -2860,6 +2906,19 @@ mod tests {
             payload,
             created_at: 1_796_500_100_000,
         }
+    }
+
+    #[test]
+    fn welcome_resyncs_the_directory_without_acking_unapplied_events() {
+        let follow = follow_up_welcome(4, 9);
+        assert!(
+            follow.resync_directory,
+            "welcome must refetch channels and members"
+        );
+        assert_eq!(
+            follow.last_seq, 4,
+            "welcome head_seq is not applied yet, acking it skips the gap on the next reconnect"
+        );
     }
 
     #[test]

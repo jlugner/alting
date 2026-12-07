@@ -171,3 +171,103 @@ async fn principal_and_membership_changes_reach_open_websockets() {
     assert_eq!(dm_event.payload["kind"], "dm");
     assert_eq!(dm_event.payload["created_by"], boot.principal.id.as_str());
 }
+
+async fn boot_owner(base_url: &str) -> (AltingClient, AltingClient) {
+    let anon = AltingClient::new(base_url, None).unwrap();
+    let boot = anon
+        .bootstrap_owner(&BootstrapOwnerRequest {
+            username: "dev".to_string(),
+            password: "password123".to_string(),
+            display_name: Some("Dev".to_string()),
+            email: None,
+        })
+        .await
+        .unwrap();
+    let owner = anon.with_token(boot.token);
+    (anon, owner)
+}
+
+async fn register_human(anon: &AltingClient, owner: &AltingClient, username: &str) {
+    let invite = owner
+        .create_invite(&CreateInviteRequest {
+            max_uses: Some(2),
+            expires_in_hours: Some(24),
+        })
+        .await
+        .unwrap();
+    anon.register(&RegisterRequest {
+        invite_code: invite.invite.code,
+        username: username.to_string(),
+        password: "password123".to_string(),
+        display_name: Some(username.to_string()),
+        email: None,
+    })
+    .await
+    .unwrap();
+}
+
+fn is_human_created(event: &EventEnvelope, handle: &str) -> bool {
+    event.event_type == "principal.created" && event.payload["handle"] == handle
+}
+
+#[tokio::test]
+async fn reconnect_replays_a_principal_created_while_disconnected() {
+    let (base_url, _dir) = spawn_test_server().await;
+    let (anon, owner) = boot_owner(&base_url).await;
+    let mut owner_ws = owner.connect_ws(0).await.unwrap();
+    catch_up(&mut owner_ws).await;
+    drop(owner_ws);
+
+    register_human(&anon, &owner, "bob").await;
+
+    let mut owner_ws = owner.connect_ws(0).await.unwrap();
+    let replayed = next_event_where(&mut owner_ws, Duration::from_secs(2), |event| {
+        is_human_created(event, "bob")
+    })
+    .await;
+    assert!(
+        replayed.is_some(),
+        "a socket that reconnects from an honest cursor receives the join it missed"
+    );
+}
+
+#[tokio::test]
+async fn acking_welcome_head_before_replay_drops_the_missed_join() {
+    let (base_url, _dir) = spawn_test_server().await;
+    let (anon, owner) = boot_owner(&base_url).await;
+    let mut owner_ws = owner.connect_ws(0).await.unwrap();
+    catch_up(&mut owner_ws).await;
+    drop(owner_ws);
+
+    register_human(&anon, &owner, "bob").await;
+
+    let mut partial = owner.connect_ws(0).await.unwrap();
+    let welcome = partial.next_frame().await.unwrap().unwrap();
+    let ServerFrame::Welcome { head_seq, .. } = welcome else {
+        panic!("expected welcome, got {welcome:?}");
+    };
+    drop(partial);
+
+    let mut resumed = owner.connect_ws(head_seq).await.unwrap();
+    let mut saw_bob = false;
+    loop {
+        match tokio::time::timeout(Duration::from_millis(500), resumed.next_frame()).await {
+            Ok(Ok(Some(ServerFrame::Event { event }))) if is_human_created(&event, "bob") => {
+                saw_bob = true;
+            }
+            Ok(Ok(Some(ServerFrame::CaughtUp { .. }))) => break,
+            Ok(Ok(Some(_))) => {}
+            _ => break,
+        }
+    }
+    assert!(
+        !saw_bob,
+        "the server will not replay a join once the client has acked the welcome head"
+    );
+
+    let listed = owner.list_principals().await.unwrap();
+    assert!(
+        listed.principals.iter().any(|principal| principal.handle == "bob"),
+        "the join is still on the member list the client can resync"
+    );
+}
