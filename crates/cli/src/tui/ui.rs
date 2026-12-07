@@ -1103,15 +1103,6 @@ fn draw_footer(frame: &mut Frame, state: &AppState, area: Rect) {
         return;
     }
 
-    if let Some(tag) = &state.available_update {
-        let hint = crate::update_check::update_available_hint(tag);
-        frame.render_widget(
-            Paragraph::new(Span::styled(format!(" {hint}"), Style::default().fg(WARN_COLOR))),
-            area,
-        );
-        return;
-    }
-
     let hint = match state.focus {
         FocusPane::Composer | FocusPane::InspectorComposer => {
             " INSERT  ·  Enter send  ·  Esc navigate  ·  Ctrl+K jump  ·  Ctrl+B sidebar  ·  Ctrl+C quit"
@@ -1126,10 +1117,48 @@ fn draw_footer(frame: &mut Frame, state: &AppState, area: Rect) {
             " INSPECTOR  ·  j/k select  ·  i reply  ·  1-4 react  ·  h timeline  ·  Esc close"
         }
     };
+    if let Some(tag) = &state.available_update {
+        let laid = layout_update_footer(hint, tag, area.width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(laid.hints, Style::default().fg(FG_MUTED)),
+                Span::raw(laid.gap),
+                Span::styled(laid.notice, Style::default().fg(amber())),
+            ])),
+            area,
+        );
+        return;
+    }
     frame.render_widget(
         Paragraph::new(Span::styled(hint, Style::default().fg(FG_MUTED))),
         area,
     );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpdateFooter {
+    pub hints: String,
+    pub gap: String,
+    pub notice: String,
+}
+
+pub(crate) fn layout_update_footer(hints: &str, tag: &str, width: usize) -> UpdateFooter {
+    let full = crate::update_check::update_available_hint(tag);
+    let short = format!("U: update {tag}");
+    let notice_src = if full.width() <= width { full } else { short };
+    let notice = if notice_src.width() <= width {
+        notice_src
+    } else {
+        truncate_str(&notice_src, width)
+    };
+    let hint_budget = width.saturating_sub(notice.width()).saturating_sub(1);
+    let hints = truncate_str(hints, hint_budget);
+    let gap_cols = width.saturating_sub(hints.width() + notice.width());
+    UpdateFooter {
+        hints,
+        gap: " ".repeat(gap_cols),
+        notice,
+    }
 }
 
 fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {

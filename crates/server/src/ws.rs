@@ -29,24 +29,27 @@ async fn send_frame(
 async fn handle_socket(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
 
-    // Expect Hello frame first
-    let hello_msg = match receiver.next().await {
-        Some(Ok(Message::Text(text))) => text,
-        _ => return,
-    };
-
-    let (token, last_seq) = match serde_json::from_str::<ClientFrame>(&hello_msg) {
-        Ok(ClientFrame::Hello { token, last_seq }) => (token, last_seq),
-        _ => {
-            let _ = send_frame(
-                &mut sender,
-                &ServerFrame::Error {
-                    code: "protocol_error".to_string(),
-                    message: "expected hello frame first".to_string(),
-                },
-            )
-            .await;
-            return;
+    let (token, last_seq) = loop {
+        let hello_msg = match receiver.next().await {
+            Some(Ok(Message::Text(text))) => text,
+            _ => return,
+        };
+        match classify_client_text(&hello_msg) {
+            ClientText::Hello { token, last_seq } => break (token, last_seq),
+            ClientText::Unknown => {
+                tracing::debug!(frame = %hello_msg, "skipping unknown client frame");
+            }
+            ClientText::Frame(_) | ClientText::Invalid => {
+                let _ = send_frame(
+                    &mut sender,
+                    &ServerFrame::Error {
+                        code: "protocol_error".to_string(),
+                        message: "expected hello frame first".to_string(),
+                    },
+                )
+                .await;
+                return;
+            }
         }
     };
 
@@ -84,11 +87,18 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     };
 
+    let client_release = state
+        .client_release
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone());
+
     if send_frame(
         &mut sender,
         &ServerFrame::Welcome {
             principal_id: auth.principal_id.clone(),
             head_seq,
+            client_release,
         },
     )
     .await
@@ -184,6 +194,17 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         }
                     }
                     Ok(HubItem::PromptResolved { .. }) => {}
+                    Ok(HubItem::ClientRelease { tag }) => {
+                        if send_frame(
+                            &mut sender,
+                            &ServerFrame::ClientReleaseAvailable { tag },
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(principal = %auth.principal_id, skipped, "ws subscriber lagged");
                         let current = current_head_seq(&state.pool).await.unwrap_or(head_seq);
@@ -203,16 +224,24 @@ async fn handle_client_frame(
     text: &str,
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
 ) -> bool {
-    let Ok(frame) = serde_json::from_str::<ClientFrame>(text) else {
-        return send_frame(
-            sender,
-            &ServerFrame::Error {
-                code: "bad_frame".to_string(),
-                message: "invalid client frame JSON".to_string(),
-            },
-        )
-        .await
-        .is_ok();
+    let frame = match classify_client_text(text) {
+        ClientText::Unknown => {
+            tracing::debug!(frame = %text, "skipping unknown client frame");
+            return true;
+        }
+        ClientText::Invalid => {
+            return send_frame(
+                sender,
+                &ServerFrame::Error {
+                    code: "bad_frame".to_string(),
+                    message: "invalid client frame JSON".to_string(),
+                },
+            )
+            .await
+            .is_ok();
+        }
+        ClientText::Hello { .. } => return true,
+        ClientText::Frame(frame) => frame,
     };
 
     match frame {
@@ -232,7 +261,44 @@ async fn handle_client_frame(
             }
             true
         }
-        ClientFrame::Hello { .. } => true,
+        ClientFrame::Hello { .. } | ClientFrame::Unknown => true,
+    }
+}
+
+enum ClientText {
+    Hello { token: String, last_seq: i64 },
+    Frame(ClientFrame),
+    Unknown,
+    Invalid,
+}
+
+fn classify_client_text(text: &str) -> ClientText {
+    match serde_json::from_str::<ClientFrame>(text) {
+        Ok(ClientFrame::Hello { token, last_seq }) => ClientText::Hello { token, last_seq },
+        Ok(ClientFrame::Unknown) => ClientText::Unknown,
+        Ok(frame) => ClientText::Frame(frame),
+        Err(_) => ClientText::Invalid,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_client_frame_is_skipped_and_invalid_json_is_not() {
+        assert!(matches!(
+            classify_client_text(r#"{"type":"from_the_future","n":1}"#),
+            ClientText::Unknown
+        ));
+        assert!(matches!(
+            classify_client_text(r#"{"type":"ping"}"#),
+            ClientText::Frame(ClientFrame::Ping)
+        ));
+        assert!(matches!(
+            classify_client_text("not json"),
+            ClientText::Invalid
+        ));
     }
 }
 

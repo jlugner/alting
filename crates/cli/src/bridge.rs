@@ -109,6 +109,7 @@ pub async fn run_bridge(
                         ServerFrame::Welcome {
                             principal_id,
                             head_seq,
+                            ..
                         } => {
                             eprintln!("bridge online as {principal_id} (head_seq={head_seq})");
                         }

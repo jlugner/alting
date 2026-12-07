@@ -1643,7 +1643,9 @@ async fn run_ws_sync_loop(
                             }
                             Ok(Some(ServerFrame::WakeTrigger { .. }))
                             | Ok(Some(ServerFrame::Pong))
-                            | Ok(Some(ServerFrame::Error { .. })) => {}
+                            | Ok(Some(ServerFrame::Error { .. }))
+                            | Ok(Some(ServerFrame::ClientReleaseAvailable { .. }))
+                            | Ok(Some(ServerFrame::Unknown)) => {}
                             Ok(None) | Err(_) => {
                                 break;
                             }
