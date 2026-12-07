@@ -75,7 +75,10 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(api::health))
         .route("/join/{code}", get(api::join_invite_page))
-        .route("/api/v1/auth/bootstrap", post(api::bootstrap_owner))
+        .route(
+            "/api/v1/auth/bootstrap",
+            get(api::bootstrap_status).post(api::bootstrap_owner),
+        )
         .route("/api/v1/auth/register", post(api::register))
         .route("/api/v1/auth/login", post(api::login))
         .route("/api/v1/auth/me", get(api::me).patch(api::update_me))

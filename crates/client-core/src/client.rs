@@ -1,7 +1,8 @@
 use alting_protocol::{
     AckEventsRequest, AckEventsResponse, AgentConfigView, AttachmentView, AuthResponse,
-    BootstrapOwnerRequest, ChannelId, ChannelView, ClientFrame, CreateAgentRequest,
-    CreateAgentResponse, CreateChannelRequest, CreateInviteRequest, CreateInviteResponse,
+    BootstrapOwnerRequest, BootstrapStatus, ChannelId, ChannelView, ClientFrame,
+    CreateAgentRequest, CreateAgentResponse, CreateChannelRequest, CreateInviteRequest,
+    CreateInviteResponse,
     CreatePromptRequest, InteractivePromptView, ListAgentsResponse, ListChannelsResponse,
     ListMessagesQuery, ListMessagesResponse, ListPinsResponse, ListPrincipalsResponse,
     LoginRequest, MessageId, MessageView, OpenDmRequest, PrincipalId, PrincipalView, PromptId,
@@ -127,6 +128,12 @@ impl AltingClient {
 
     pub async fn health(&self) -> Result<serde_json::Value, ClientError> {
         let url = self.endpoint("health")?;
+        let resp = self.http.get(url).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn bootstrap_status(&self) -> Result<BootstrapStatus, ClientError> {
+        let url = self.endpoint("api/v1/auth/bootstrap")?;
         let resp = self.http.get(url).send().await?;
         Self::parse_response(resp).await
     }

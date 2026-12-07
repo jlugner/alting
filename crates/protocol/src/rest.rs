@@ -15,6 +15,11 @@ pub struct BootstrapOwnerRequest {
     pub email: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BootstrapStatus {
+    pub bootstrapped: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterRequest {
     pub invite_code: String,
