@@ -2,9 +2,11 @@ mod state;
 mod ui;
 
 use crate::config::{save_config, CliConfig};
+use alting_core::client::health_is_bootstrapped;
 use alting_core::AltingClient;
 use alting_protocol::{
-    AgentConfigView, ChannelId, ChannelKind, ChannelView, CreateChannelRequest, EventEnvelope,
+    AgentConfigView, BootstrapOwnerRequest, ChannelId, ChannelKind, ChannelView,
+    CreateChannelRequest, EventEnvelope,
     ListMessagesQuery, LoginRequest, MessageBlock, MessageId, MessageView, PrincipalId,
     PrincipalView, PromptStyle, RegisterRequest, ResolvePromptRequest, SearchHit, SearchQuery,
     SendMessageRequest, ServerFrame, UpdateMessageRequest,
@@ -61,6 +63,7 @@ enum BackendMsg {
         me: PrincipalView,
     },
     LoginFailed(String),
+    ServerHasNoOwner,
     BootstrapLoaded {
         me: PrincipalView,
         channels: Vec<ChannelView>,
@@ -282,6 +285,11 @@ fn handle_backend_msg(
             if let Some(Modal::Login(ref mut form)) = state.modal {
                 form.submitting = false;
                 form.error = Some(err);
+            }
+        }
+        BackendMsg::ServerHasNoOwner => {
+            if let Some(Modal::Login(ref mut form)) = state.modal {
+                form.offer_owner_creation();
             }
         }
         BackendMsg::BootstrapLoaded {
@@ -969,10 +977,10 @@ fn handle_modal_key(
             }
             if !form.submitting {
                 match key.code {
-                    KeyCode::Left => form.set_mode(AuthMode::SignIn),
-                    KeyCode::Right => form.set_mode(AuthMode::Register),
+                    KeyCode::Left => form.prev_mode(),
+                    KeyCode::Right => form.next_mode(),
                     KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        form.toggle_mode();
+                        form.next_mode();
                     }
                     KeyCode::Tab | KeyCode::Down => {
                         if form.active_field == LoginField::Url {
@@ -995,56 +1003,43 @@ fn handle_modal_key(
                             state.modal = Some(Modal::Login(form));
                             return;
                         }
-                        match form.mode {
-                            AuthMode::SignIn => {
-                                if form.url.trim().is_empty()
-                                    || form.username.trim().is_empty()
-                                    || form.password.is_empty()
-                                {
-                                    form.error =
-                                        Some("Enter server URL, username, and password.".to_string());
-                                } else {
-                                    form.submitting = true;
-                                    form.error = None;
-                                    spawn_login(
-                                        form.url.trim().to_string(),
-                                        form.username.trim().to_string(),
-                                        form.password.clone(),
-                                        cfg_path.clone(),
-                                        cfg.clone(),
-                                        tx.clone(),
-                                    );
-                                }
-                            }
-                            AuthMode::Register => {
-                                if form.url.trim().is_empty()
-                                    || form.invite_code.trim().is_empty()
-                                    || form.username.trim().is_empty()
-                                    || form.password.is_empty()
-                                {
-                                    form.error = Some(
-                                        "Enter server URL, invite code, username, and password."
-                                            .to_string(),
-                                    );
-                                } else {
-                                    form.submitting = true;
-                                    form.error = None;
-                                    let display_name = form.display_name.trim().to_string();
-                                    spawn_register(
-                                        form.url.trim().to_string(),
-                                        form.invite_code.trim().to_string(),
-                                        form.username.trim().to_string(),
-                                        if display_name.is_empty() {
-                                            None
-                                        } else {
-                                            Some(display_name)
-                                        },
-                                        form.password.clone(),
-                                        cfg_path.clone(),
-                                        cfg.clone(),
-                                        tx.clone(),
-                                    );
-                                }
+                        if let Some(err) = form.submit_error() {
+                            form.error = Some(err.to_string());
+                        } else {
+                            form.submitting = true;
+                            form.error = None;
+                            let url = form.url.trim().to_string();
+                            let username = form.username.trim().to_string();
+                            let display_name = Some(form.display_name.trim().to_string())
+                                .filter(|name| !name.is_empty());
+                            match form.mode {
+                                AuthMode::SignIn => spawn_login(
+                                    url,
+                                    username,
+                                    form.password.clone(),
+                                    cfg_path.clone(),
+                                    cfg.clone(),
+                                    tx.clone(),
+                                ),
+                                AuthMode::CreateOwner => spawn_bootstrap_owner(
+                                    url,
+                                    username,
+                                    display_name,
+                                    form.password.clone(),
+                                    cfg_path.clone(),
+                                    cfg.clone(),
+                                    tx.clone(),
+                                ),
+                                AuthMode::Register => spawn_register(
+                                    url,
+                                    form.invite_code.trim().to_string(),
+                                    username,
+                                    display_name,
+                                    form.password.clone(),
+                                    cfg_path.clone(),
+                                    cfg.clone(),
+                                    tx.clone(),
+                                ),
                             }
                         }
                     }
@@ -2026,6 +2021,60 @@ fn spawn_login(
                 });
             }
             Err(err) => {
+                let health = tokio::time::timeout(Duration::from_secs(5), client.health()).await;
+                let has_no_owner = matches!(
+                    health,
+                    Ok(Ok(ref body)) if health_is_bootstrapped(body) == Some(false)
+                );
+                let _ = tx.send(if has_no_owner {
+                    BackendMsg::ServerHasNoOwner
+                } else {
+                    BackendMsg::LoginFailed(format_client_error(&err))
+                });
+            }
+        }
+    });
+}
+
+fn spawn_bootstrap_owner(
+    url: String,
+    username: String,
+    display_name: Option<String>,
+    password: String,
+    cfg_path: PathBuf,
+    mut cfg: CliConfig,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        let client = match AltingClient::new(&url, None) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = tx.send(BackendMsg::LoginFailed(format_client_error(&err)));
+                return;
+            }
+        };
+        match client
+            .bootstrap_owner(&BootstrapOwnerRequest {
+                username,
+                password,
+                display_name,
+                email: None,
+            })
+            .await
+        {
+            Ok(res) => {
+                cfg.url = Some(url.clone());
+                cfg.username = Some(res.principal.handle.clone());
+                cfg.token = Some(res.token.clone());
+                let _ = save_config(&cfg_path, &cfg);
+                let authed = client.with_token(res.token);
+                let _ = tx.send(BackendMsg::LoggedIn {
+                    client: authed,
+                    server_url: url,
+                    me: res.principal,
+                });
+            }
+            Err(err) => {
                 let _ = tx.send(BackendMsg::LoginFailed(format_client_error(&err)));
             }
         }
@@ -2270,5 +2319,91 @@ mod tests {
         assert!(text.contains("INVITE_XYZ"));
         assert!(text.contains("connection timed out"));
         assert!(text.contains("Enter join"));
+    }
+
+    #[test]
+    fn tui_renders_create_owner_modal_with_masked_passwords() {
+        let mut state = sample_state();
+        let mut form = LoginModal::new(
+            "https://alting.example.com".to_string(),
+            Some("owner".to_string()),
+        );
+        form.set_mode(AuthMode::CreateOwner);
+        form.password = "secret".to_string();
+        form.confirm_password = "secret".to_string();
+        state.modal = Some(Modal::Login(form));
+
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let text = buffer_text(&term);
+        assert!(text.contains("Create owner"));
+        assert!(text.contains("Create the server owner"));
+        assert!(text.contains("Confirm"));
+        assert!(text.contains("••••••"));
+        assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn login_modes_cycle_and_keep_the_active_field_visible() {
+        let mut form = LoginModal::new("https://alting.example.com".to_string(), None);
+        assert_eq!(form.mode, AuthMode::SignIn);
+
+        form.next_mode();
+        assert_eq!(form.mode, AuthMode::CreateOwner);
+        form.active_field = LoginField::ConfirmPassword;
+        form.error = Some("stale".to_string());
+
+        form.next_mode();
+        assert_eq!(form.mode, AuthMode::Register);
+        assert_eq!(form.error, None);
+        assert!(form.fields().contains(&form.active_field));
+
+        form.next_mode();
+        assert_eq!(form.mode, AuthMode::SignIn);
+        assert!(form.fields().contains(&form.active_field));
+
+        form.prev_mode();
+        assert_eq!(form.mode, AuthMode::Register);
+        form.prev_mode();
+        assert_eq!(form.mode, AuthMode::CreateOwner);
+        assert!(form.fields().contains(&form.active_field));
+        assert!(!form.fields().contains(&LoginField::InviteCode));
+    }
+
+    #[test]
+    fn create_owner_requires_matching_confirmation() {
+        let mut form = LoginModal::new(
+            "https://alting.example.com".to_string(),
+            Some("owner".to_string()),
+        );
+        form.set_mode(AuthMode::CreateOwner);
+        form.password = "secret".to_string();
+        form.confirm_password = "secreT".to_string();
+        assert_eq!(form.submit_error(), Some("Those passwords do not match."));
+
+        form.confirm_password = "secret".to_string();
+        assert_eq!(form.submit_error(), None);
+    }
+
+    #[test]
+    fn failed_sign_in_on_unclaimed_server_offers_owner_creation() {
+        let mut form = LoginModal::new(
+            "https://alting.example.com".to_string(),
+            Some("owner".to_string()),
+        );
+        form.password = "secret".to_string();
+        form.submitting = true;
+
+        form.offer_owner_creation();
+        assert_eq!(form.mode, AuthMode::CreateOwner);
+        assert_eq!(
+            form.error.as_deref(),
+            Some("This server has no owner yet. Create one.")
+        );
+        assert!(!form.submitting);
+        assert_eq!(form.url, "https://alting.example.com");
+        assert_eq!(form.username, "owner");
+        assert_eq!(form.password, "secret");
+        assert_eq!(form.active_field, LoginField::ConfirmPassword);
     }
 }

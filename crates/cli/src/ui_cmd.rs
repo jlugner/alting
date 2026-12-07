@@ -1,5 +1,6 @@
 mod ios_sim;
 
+use crate::secret::PasswordArgs;
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -134,8 +135,8 @@ pub enum UiActCommand {
         url: String,
         #[arg(long)]
         username: String,
-        #[arg(long)]
-        password: String,
+        #[command(flatten)]
+        password: PasswordArgs,
         #[arg(long)]
         display_name: Option<String>,
     },
@@ -145,8 +146,8 @@ pub enum UiActCommand {
         url: String,
         #[arg(long)]
         username: String,
-        #[arg(long)]
-        password: String,
+        #[command(flatten)]
+        password: PasswordArgs,
     },
     /// Select a workspace by id
     SelectWorkspace { id: String },
@@ -308,7 +309,7 @@ pub fn build_action_json(cmd: &UiActCommand) -> Result<Value, Box<dyn std::error
         } => UiActionPayload::Bootstrap {
             url: url.clone(),
             username: username.clone(),
-            password: password.clone(),
+            password: password.resolve(true)?,
             display_name: display_name.clone(),
         },
         UiActCommand::Login {
@@ -318,7 +319,7 @@ pub fn build_action_json(cmd: &UiActCommand) -> Result<Value, Box<dyn std::error
         } => UiActionPayload::Login {
             url: url.clone(),
             username: username.clone(),
-            password: password.clone(),
+            password: password.resolve(false)?,
         },
         UiActCommand::SelectWorkspace { id } => {
             UiActionPayload::SelectWorkspace { id: id.clone() }
@@ -613,7 +614,10 @@ mod tests {
         let bootstrap = build_action_json(&UiActCommand::Bootstrap {
             url: "http://127.0.0.1:8080".into(),
             username: "jesper".into(),
-            password: "secret".into(),
+            password: PasswordArgs {
+                password: Some("secret".into()),
+                password_stdin: false,
+            },
             display_name: Some("Jesper".into()),
         })
         .unwrap();

@@ -212,9 +212,13 @@ impl ComposerState {
     }
 }
 
+pub const NO_OWNER_YET: &str = "This server has no owner yet. Create one.";
+pub const PASSWORDS_DIFFER: &str = "Those passwords do not match.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthMode {
     SignIn,
+    CreateOwner,
     Register,
 }
 
@@ -225,6 +229,7 @@ pub enum LoginField {
     Username,
     DisplayName,
     Password,
+    ConfirmPassword,
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +240,7 @@ pub struct LoginModal {
     pub username: String,
     pub display_name: String,
     pub password: String,
+    pub confirm_password: String,
     pub active_field: LoginField,
     pub submitting: bool,
     pub error: Option<String>,
@@ -256,6 +262,7 @@ impl LoginModal {
             username: default_user.unwrap_or_default(),
             display_name: String::new(),
             password: String::new(),
+            confirm_password: String::new(),
             active_field,
             submitting: false,
             error: None,
@@ -277,6 +284,7 @@ impl LoginModal {
             username: String::new(),
             display_name: String::new(),
             password: String::new(),
+            confirm_password: String::new(),
             active_field,
             submitting: false,
             error: None,
@@ -289,19 +297,56 @@ impl LoginModal {
         }
         self.mode = mode;
         self.error = None;
-        if mode == AuthMode::SignIn
-            && matches!(self.active_field, LoginField::InviteCode | LoginField::DisplayName)
-        {
-            self.active_field = LoginField::Username;
-        } else if mode == AuthMode::Register && self.invite_code.trim().is_empty() {
+        if mode == AuthMode::Register && self.invite_code.trim().is_empty() {
             self.active_field = LoginField::InviteCode;
+        } else if !self.fields().contains(&self.active_field) {
+            self.active_field = if self.active_field == LoginField::ConfirmPassword {
+                LoginField::Password
+            } else {
+                LoginField::Username
+            };
         }
     }
 
-    pub fn toggle_mode(&mut self) {
+    pub fn next_mode(&mut self) {
+        self.set_mode(match self.mode {
+            AuthMode::SignIn => AuthMode::CreateOwner,
+            AuthMode::CreateOwner => AuthMode::Register,
+            AuthMode::Register => AuthMode::SignIn,
+        });
+    }
+
+    pub fn prev_mode(&mut self) {
+        self.set_mode(match self.mode {
+            AuthMode::SignIn => AuthMode::Register,
+            AuthMode::CreateOwner => AuthMode::SignIn,
+            AuthMode::Register => AuthMode::CreateOwner,
+        });
+    }
+
+    /// Switches a failed sign-in to owner creation, keeping the server, username, and password.
+    pub fn offer_owner_creation(&mut self) {
+        self.submitting = false;
+        self.set_mode(AuthMode::CreateOwner);
+        self.active_field = LoginField::ConfirmPassword;
+        self.error = Some(NO_OWNER_YET.to_string());
+    }
+
+    pub fn submit_error(&self) -> Option<&'static str> {
+        let missing_basics = self.url.trim().is_empty()
+            || self.username.trim().is_empty()
+            || self.password.is_empty();
         match self.mode {
-            AuthMode::SignIn => self.set_mode(AuthMode::Register),
-            AuthMode::Register => self.set_mode(AuthMode::SignIn),
+            AuthMode::SignIn | AuthMode::CreateOwner if missing_basics => {
+                Some("Enter server URL, username, and password.")
+            }
+            AuthMode::CreateOwner if self.password != self.confirm_password => {
+                Some(PASSWORDS_DIFFER)
+            }
+            AuthMode::Register if missing_basics || self.invite_code.trim().is_empty() => {
+                Some("Enter server URL, invite code, username, and password.")
+            }
+            _ => None,
         }
     }
 
@@ -326,6 +371,13 @@ impl LoginModal {
     pub fn fields(&self) -> &'static [LoginField] {
         match self.mode {
             AuthMode::SignIn => &[LoginField::Url, LoginField::Username, LoginField::Password],
+            AuthMode::CreateOwner => &[
+                LoginField::Url,
+                LoginField::Username,
+                LoginField::DisplayName,
+                LoginField::Password,
+                LoginField::ConfirmPassword,
+            ],
             AuthMode::Register => &[
                 LoginField::Url,
                 LoginField::InviteCode,
@@ -361,6 +413,7 @@ impl LoginModal {
             LoginField::Username => &mut self.username,
             LoginField::DisplayName => &mut self.display_name,
             LoginField::Password => &mut self.password,
+            LoginField::ConfirmPassword => &mut self.confirm_password,
         }
     }
 }

@@ -57,6 +57,11 @@ pub struct MeResponse {
     pub scopes: Vec<TokenScope>,
 }
 
+/// Reads `bootstrapped` from a `/health` body. Servers that predate the field yield `None`.
+pub fn health_is_bootstrapped(health: &serde_json::Value) -> Option<bool> {
+    health.get("bootstrapped")?.as_bool()
+}
+
 #[derive(Debug, Clone)]
 pub struct AltingClient {
     base_url: Url,
@@ -620,5 +625,19 @@ impl WsConnection {
     pub async fn close(mut self) -> Result<(), ClientError> {
         self.stream.close(None).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::health_is_bootstrapped;
+    use serde_json::json;
+
+    #[test]
+    fn health_bootstrapped_is_read_only_from_a_bool() {
+        assert_eq!(health_is_bootstrapped(&json!({"bootstrapped": true})), Some(true));
+        assert_eq!(health_is_bootstrapped(&json!({"bootstrapped": false})), Some(false));
+        assert_eq!(health_is_bootstrapped(&json!({"status": "ok"})), None);
+        assert_eq!(health_is_bootstrapped(&json!({"bootstrapped": 0})), None);
     }
 }
