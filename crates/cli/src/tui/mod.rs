@@ -72,7 +72,7 @@ enum BackendMsg {
         channels: Vec<ChannelView>,
         agents: Vec<AgentConfigView>,
         principals: Vec<PrincipalView>,
-        head_seq: i64,
+        head_seq: Option<i64>,
     },
     ChannelMessages {
         channel_id: ChannelId,
@@ -348,7 +348,9 @@ fn handle_backend_msg(
             head_seq,
         } => {
             state.me = Some(me);
-            state.install_unread_snapshot(&channels, head_seq);
+            if let Some(head_seq) = head_seq {
+                state.install_unread_snapshot(&channels, head_seq);
+            }
             state.channels = channels;
             state.agents = agents;
             state.principals = principals;
@@ -1928,8 +1930,8 @@ fn spawn_bootstrap(client: AltingClient, tx: mpsc::UnboundedSender<BackendMsg>) 
             }
         };
         let listed = client.list_channels().await.ok();
-        let head_seq = listed.as_ref().map(|r| r.head_seq).unwrap_or(0);
-        let channels = listed.map(|r| r.channels).unwrap_or_default();
+        let head_seq = listed.as_ref().map(|listed| listed.head_seq);
+        let channels = listed.map(|listed| listed.channels).unwrap_or_default();
         let agents = client
             .list_agents()
             .await

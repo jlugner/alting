@@ -1422,7 +1422,6 @@ impl AppState {
 
         let selected_ch = self.selected_channel_id.as_ref();
 
-        // Update active thread replies or root
         if let Some(ref root_id) = msg.thread_root_id {
             if let Some(parent) = self.messages.iter_mut().find(|m| &m.id == root_id) {
                 if is_new {
@@ -1448,7 +1447,6 @@ impl AppState {
             return;
         }
 
-        // Top-level message in current channel
         if selected_ch == Some(&msg.channel_id) {
             if let Some(existing) = self.messages.iter_mut().find(|m| m.id == msg.id) {
                 *existing = msg.clone();
