@@ -31,6 +31,22 @@ async fn health_bootstrapped_flips_when_owner_is_claimed() {
     assert_eq!(before["bootstrapped"], false);
     assert!(before.get("human_count").is_none());
 
+    let unclaimed_login = anon
+        .login(&LoginRequest {
+            username: "dev".to_string(),
+            password: "nope".to_string(),
+            token_name: None,
+        })
+        .await;
+    match unclaimed_login {
+        Err(ClientError::Api {
+            status: 401,
+            ref message,
+            ..
+        }) => assert_eq!(message, "This server has no owner yet."),
+        other => panic!("expected unclaimed login 401, got {other:?}"),
+    }
+
     anon.bootstrap_owner(&BootstrapOwnerRequest {
         username: "jesper".to_string(),
         password: "correct-horse-battery".to_string(),
@@ -43,6 +59,22 @@ async fn health_bootstrapped_flips_when_owner_is_claimed() {
     let after = anon.health().await.unwrap();
     assert_eq!(after["bootstrapped"], true);
     assert!(after.get("human_count").is_none());
+
+    let wrong_password = anon
+        .login(&LoginRequest {
+            username: "jesper".to_string(),
+            password: "nope".to_string(),
+            token_name: None,
+        })
+        .await;
+    match wrong_password {
+        Err(ClientError::Api {
+            status: 401,
+            ref message,
+            ..
+        }) => assert_eq!(message, "invalid username or password"),
+        other => panic!("expected invalid password 401, got {other:?}"),
+    }
 }
 
 #[tokio::test]

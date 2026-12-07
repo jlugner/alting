@@ -302,15 +302,7 @@ struct ServerConnectForm: View {
                 }
                 onConnected()
             } catch {
-                let loginError = AltingFormatters.errorMessage(error)
-                if mode == .signIn {
-                    errorMessage = await ServerClaim.signInFailureMessage(
-                        serverUrl: cleanUrl,
-                        loginError: loginError
-                    )
-                } else {
-                    errorMessage = loginError
-                }
+                errorMessage = AltingFormatters.errorMessage(error)
             }
             isSubmitting = false
         }

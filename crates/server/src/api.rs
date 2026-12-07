@@ -57,17 +57,22 @@ async fn resolve_channel_id(
     service::resolve_channel_id(state, channel_ref).await
 }
 
-pub async fn health(State(state): State<AppState>) -> Result<Json<serde_json::Value>, AppError> {
+async fn workspace_bootstrapped(pool: &sqlx::SqlitePool) -> Result<bool, AppError> {
     let row = sqlx::query("SELECT EXISTS(SELECT 1 FROM human_accounts) AS bootstrapped")
-        .fetch_one(&state.pool)
+        .fetch_one(pool)
         .await?;
     let bootstrapped: i64 = row.try_get("bootstrapped")?;
+    Ok(bootstrapped != 0)
+}
+
+pub async fn health(State(state): State<AppState>) -> Result<Json<serde_json::Value>, AppError> {
+    let bootstrapped = workspace_bootstrapped(&state.pool).await?;
     Ok(Json(json!({
         "status": "ok",
         "service": "alting-server",
         "storage_backend": state.storage.backend_kind().as_str(),
         "max_upload_bytes": state.max_upload_bytes,
-        "bootstrapped": bootstrapped != 0,
+        "bootstrapped": bootstrapped,
     })))
 }
 
@@ -413,8 +418,15 @@ pub async fn login(
     )
     .bind(&username)
     .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::Unauthorized("invalid username or password".to_string()))?;
+    .await?;
+    let Some(row) = row else {
+        let message = if workspace_bootstrapped(&state.pool).await? {
+            "invalid username or password"
+        } else {
+            "This server has no owner yet."
+        };
+        return Err(AppError::Unauthorized(message.to_string()));
+    };
 
     let principal_id_str: String = row.try_get("id")?;
     let password_hash: String = row.try_get("password_hash")?;
