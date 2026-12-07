@@ -185,10 +185,9 @@ impl ComposerState {
             }
         }
         let query = &before[at_pos + 1..];
-        if query
-            .chars()
-            .any(|c| c.is_whitespace() || !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'))
-        {
+        if query.chars().any(|c| {
+            c.is_whitespace() || !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+        }) {
             return None;
         }
         let token = before[at_pos..].to_string();
@@ -215,7 +214,25 @@ impl ComposerState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthMode {
     SignIn,
+    CreateOwner,
     Register,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerClaim {
+    Unknown,
+    Bootstrapped,
+    Unclaimed,
+}
+
+impl ServerClaim {
+    pub fn from_health(bootstrapped: Option<bool>) -> Self {
+        match bootstrapped {
+            Some(true) => Self::Bootstrapped,
+            Some(false) => Self::Unclaimed,
+            None => Self::Unknown,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +242,15 @@ pub enum LoginField {
     Username,
     DisplayName,
     Password,
+    PasswordConfirm,
+}
+
+pub fn sign_in_failure_message(api_message: &str, claim: ServerClaim) -> String {
+    if claim == ServerClaim::Unclaimed {
+        "This server has no owner yet; create one".to_string()
+    } else {
+        api_message.to_string()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -235,9 +261,12 @@ pub struct LoginModal {
     pub username: String,
     pub display_name: String,
     pub password: String,
+    pub password_confirm: String,
     pub active_field: LoginField,
     pub submitting: bool,
     pub error: Option<String>,
+    pub claim: ServerClaim,
+    pub user_picked_mode: bool,
 }
 
 impl LoginModal {
@@ -256,9 +285,12 @@ impl LoginModal {
             username: default_user.unwrap_or_default(),
             display_name: String::new(),
             password: String::new(),
+            password_confirm: String::new(),
             active_field,
             submitting: false,
             error: None,
+            claim: ServerClaim::Unknown,
+            user_picked_mode: false,
         }
     }
 
@@ -277,9 +309,12 @@ impl LoginModal {
             username: String::new(),
             display_name: String::new(),
             password: String::new(),
+            password_confirm: String::new(),
             active_field,
             submitting: false,
             error: None,
+            claim: ServerClaim::Unknown,
+            user_picked_mode: false,
         }
     }
 
@@ -289,19 +324,42 @@ impl LoginModal {
         }
         self.mode = mode;
         self.error = None;
-        if mode == AuthMode::SignIn
-            && matches!(self.active_field, LoginField::InviteCode | LoginField::DisplayName)
-        {
-            self.active_field = LoginField::Username;
-        } else if mode == AuthMode::Register && self.invite_code.trim().is_empty() {
+        if mode == AuthMode::Register && self.invite_code.trim().is_empty() {
             self.active_field = LoginField::InviteCode;
+        } else if !self.fields().contains(&self.active_field) {
+            self.active_field = LoginField::Username;
         }
     }
 
-    pub fn toggle_mode(&mut self) {
-        match self.mode {
-            AuthMode::SignIn => self.set_mode(AuthMode::Register),
-            AuthMode::Register => self.set_mode(AuthMode::SignIn),
+    pub fn next_mode(&mut self) {
+        self.user_picked_mode = true;
+        self.set_mode(match self.mode {
+            AuthMode::SignIn => AuthMode::CreateOwner,
+            AuthMode::CreateOwner => AuthMode::Register,
+            AuthMode::Register => AuthMode::SignIn,
+        });
+    }
+
+    pub fn prev_mode(&mut self) {
+        self.user_picked_mode = true;
+        self.set_mode(match self.mode {
+            AuthMode::SignIn => AuthMode::Register,
+            AuthMode::CreateOwner => AuthMode::SignIn,
+            AuthMode::Register => AuthMode::CreateOwner,
+        });
+    }
+
+    pub fn apply_claim(&mut self, url: &str, bootstrapped: Option<bool>) {
+        if self.url.trim() != url {
+            return;
+        }
+        self.claim = ServerClaim::from_health(bootstrapped);
+        if self.claim == ServerClaim::Unclaimed
+            && self.mode == AuthMode::SignIn
+            && !self.user_picked_mode
+            && !self.submitting
+        {
+            self.set_mode(AuthMode::CreateOwner);
         }
     }
 
@@ -326,6 +384,13 @@ impl LoginModal {
     pub fn fields(&self) -> &'static [LoginField] {
         match self.mode {
             AuthMode::SignIn => &[LoginField::Url, LoginField::Username, LoginField::Password],
+            AuthMode::CreateOwner => &[
+                LoginField::Url,
+                LoginField::Username,
+                LoginField::DisplayName,
+                LoginField::Password,
+                LoginField::PasswordConfirm,
+            ],
             AuthMode::Register => &[
                 LoginField::Url,
                 LoginField::InviteCode,
@@ -361,6 +426,7 @@ impl LoginModal {
             LoginField::Username => &mut self.username,
             LoginField::DisplayName => &mut self.display_name,
             LoginField::Password => &mut self.password,
+            LoginField::PasswordConfirm => &mut self.password_confirm,
         }
     }
 }
@@ -591,7 +657,9 @@ impl AppState {
         let mut standard: Vec<ChannelView> = self
             .channels
             .iter()
-            .filter(|c| !c.is_archived && matches!(c.kind, ChannelKind::Public | ChannelKind::Private))
+            .filter(|c| {
+                !c.is_archived && matches!(c.kind, ChannelKind::Public | ChannelKind::Private)
+            })
             .cloned()
             .collect();
         standard.sort_by(|a, b| {
@@ -874,9 +942,17 @@ impl AppState {
         None
     }
 
-    pub fn apply_activity(&mut self, principal_id: &PrincipalId, channel_id: &ChannelId, status: Option<String>) {
+    pub fn apply_activity(
+        &mut self,
+        principal_id: &PrincipalId,
+        channel_id: &ChannelId,
+        status: Option<String>,
+    ) {
         let key = channel_id.to_string();
-        match status.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        match status
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
             Some(text) => {
                 let actor = self
                     .handle_for_principal(principal_id)

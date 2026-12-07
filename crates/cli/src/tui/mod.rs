@@ -4,10 +4,10 @@ mod ui;
 use crate::config::{save_config, CliConfig};
 use alting_core::AltingClient;
 use alting_protocol::{
-    AgentConfigView, ChannelId, ChannelKind, ChannelView, CreateChannelRequest, EventEnvelope,
-    ListMessagesQuery, LoginRequest, MessageBlock, MessageId, MessageView, PrincipalId,
-    PrincipalView, PromptStyle, RegisterRequest, ResolvePromptRequest, SearchHit, SearchQuery,
-    SendMessageRequest, ServerFrame, UpdateMessageRequest,
+    AgentConfigView, BootstrapOwnerRequest, ChannelId, ChannelKind, ChannelView,
+    CreateChannelRequest, EventEnvelope, ListMessagesQuery, LoginRequest, MessageBlock, MessageId,
+    MessageView, PrincipalId, PrincipalView, PromptStyle, RegisterRequest, ResolvePromptRequest,
+    SearchHit, SearchQuery, SendMessageRequest, ServerFrame, UpdateMessageRequest,
 };
 use clap::Args;
 use crossterm::{
@@ -22,9 +22,10 @@ use crossterm::{
 use futures_util::StreamExt;
 use ratatui::{backend::CrosstermBackend, Terminal};
 use state::{
-    channel_display_name, AppState, AuthMode, ConnectionState, CreateChannelField,
-    CreateChannelModal, FocusPane, InspectorKind, LoginField, LoginModal, Modal,
-    PromptResolveModal, QuickItem, QuickSwitcherModal, SidebarEntry, QUICK_EMOJIS,
+    channel_display_name, sign_in_failure_message, AppState, AuthMode, ConnectionState,
+    CreateChannelField, CreateChannelModal, FocusPane, InspectorKind, LoginField, LoginModal,
+    Modal, PromptResolveModal, QuickItem, QuickSwitcherModal, ServerClaim, SidebarEntry,
+    QUICK_EMOJIS,
 };
 use std::collections::HashSet;
 use std::io;
@@ -61,6 +62,10 @@ enum BackendMsg {
         me: PrincipalView,
     },
     LoginFailed(String),
+    ServerClaim {
+        url: String,
+        bootstrapped: Option<bool>,
+    },
     BootstrapLoaded {
         me: PrincipalView,
         channels: Vec<ChannelView>,
@@ -167,10 +172,17 @@ pub async fn run_tui(
                 (server_url.clone(), invite_arg.trim().to_string())
             };
         state.server_url = target_url.clone();
-        state.modal = Some(Modal::Login(LoginModal::for_invite(target_url, invite_code)));
+        state.modal = Some(Modal::Login(LoginModal::for_invite(
+            target_url,
+            invite_code,
+        )));
     } else if has_token {
         spawn_bootstrap(client.clone(), tx.clone());
-        ws_handle = Some(spawn_ws_loop(client.clone(), tx.clone(), ws_stop_rx.clone()));
+        ws_handle = Some(spawn_ws_loop(
+            client.clone(),
+            tx.clone(),
+            ws_stop_rx.clone(),
+        ));
     } else {
         state.connection = ConnectionState::Disconnected;
         let modal = if let Some(parsed) = crate::invite_link::parse_invite_link(&server_url) {
@@ -179,6 +191,7 @@ pub async fn run_tui(
         } else {
             LoginModal::new(server_url.clone(), cfg.username.clone())
         };
+        spawn_claim_probe(modal.url.trim().to_string(), tx.clone());
         state.modal = Some(Modal::Login(modal));
     }
 
@@ -219,7 +232,7 @@ pub async fn run_tui(
                         handle_mouse_event(mouse, &mut state, &client, &tx);
                     }
                     Some(Ok(Event::Paste(text))) => {
-                        handle_paste_event(&text, &mut state);
+                        handle_paste_event(&text, &mut state, &tx);
                     }
                     Some(Ok(Event::Resize(w, h))) => {
                         state.update_terminal_size(w, h);
@@ -259,6 +272,7 @@ fn handle_backend_msg(
             state.connection = ConnectionState::Disconnected;
             let mut modal = LoginModal::new(state.server_url.clone(), cfg.username.clone());
             modal.error = reason;
+            spawn_claim_probe(modal.url.trim().to_string(), tx.clone());
             state.modal = Some(Modal::Login(modal));
         }
         BackendMsg::LoggedIn {
@@ -276,12 +290,26 @@ fn handle_backend_msg(
                 h.abort();
             }
             spawn_bootstrap(client.clone(), tx.clone());
-            *ws_handle = Some(spawn_ws_loop(client.clone(), tx.clone(), ws_stop_rx.clone()));
+            *ws_handle = Some(spawn_ws_loop(
+                client.clone(),
+                tx.clone(),
+                ws_stop_rx.clone(),
+            ));
         }
         BackendMsg::LoginFailed(err) => {
             if let Some(Modal::Login(ref mut form)) = state.modal {
                 form.submitting = false;
-                form.error = Some(err);
+                let message = if form.mode == AuthMode::SignIn {
+                    sign_in_failure_message(&err, form.claim)
+                } else {
+                    err
+                };
+                form.error = Some(message);
+            }
+        }
+        BackendMsg::ServerClaim { url, bootstrapped } => {
+            if let Some(Modal::Login(ref mut form)) = state.modal {
+                form.apply_claim(&url, bootstrapped);
             }
         }
         BackendMsg::BootstrapLoaded {
@@ -587,8 +615,12 @@ fn handle_sidebar_key(
             state.should_quit = true;
         }
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
-        KeyCode::Char('/') => state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default())),
-        KeyCode::Char('c') => state.modal = Some(Modal::CreateChannel(CreateChannelModal::default())),
+        KeyCode::Char('/') => {
+            state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default()))
+        }
+        KeyCode::Char('c') => {
+            state.modal = Some(Modal::CreateChannel(CreateChannelModal::default()))
+        }
         KeyCode::Char('j') | KeyCode::Down => {
             if !entries.is_empty() {
                 state.sidebar_index = (state.sidebar_index + 1).min(entries.len() - 1);
@@ -631,8 +663,12 @@ fn handle_timeline_key(
             state.should_quit = true;
         }
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
-        KeyCode::Char('/') => state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default())),
-        KeyCode::Char('c') => state.modal = Some(Modal::CreateChannel(CreateChannelModal::default())),
+        KeyCode::Char('/') => {
+            state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default()))
+        }
+        KeyCode::Char('c') => {
+            state.modal = Some(Modal::CreateChannel(CreateChannelModal::default()))
+        }
         KeyCode::Char('i') => {
             state.pending_delete_id = None;
             state.selected_message_idx = None;
@@ -862,7 +898,12 @@ fn handle_selected_message_action(
             } else {
                 state.pinned_ids.insert(selected.id.clone());
             }
-            spawn_toggle_pin(client.clone(), selected.id.clone(), !currently_pinned, tx.clone());
+            spawn_toggle_pin(
+                client.clone(),
+                selected.id.clone(),
+                !currently_pinned,
+                tx.clone(),
+            );
         }
         KeyCode::Char(d @ ('1' | '2' | '3' | '4')) => {
             let idx = (d as u8 - b'1') as usize;
@@ -958,7 +999,10 @@ fn handle_modal_key(
 
     match modal {
         Modal::Help => {
-            if !matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
+            if !matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
+            ) {
                 state.modal = Some(Modal::Help);
             }
         }
@@ -969,10 +1013,10 @@ fn handle_modal_key(
             }
             if !form.submitting {
                 match key.code {
-                    KeyCode::Left => form.set_mode(AuthMode::SignIn),
-                    KeyCode::Right => form.set_mode(AuthMode::Register),
+                    KeyCode::Left => form.prev_mode(),
+                    KeyCode::Right => form.next_mode(),
                     KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        form.toggle_mode();
+                        form.next_mode();
                     }
                     KeyCode::Tab | KeyCode::Down => {
                         if form.active_field == LoginField::Url {
@@ -980,6 +1024,7 @@ fn handle_modal_key(
                                 state.modal = Some(Modal::Login(form));
                                 return;
                             }
+                            spawn_claim_probe(form.url.trim().to_string(), tx.clone());
                         }
                         form.next_field();
                     }
@@ -995,20 +1040,53 @@ fn handle_modal_key(
                             state.modal = Some(Modal::Login(form));
                             return;
                         }
+                        if form.active_field == LoginField::Url {
+                            spawn_claim_probe(form.url.trim().to_string(), tx.clone());
+                        }
                         match form.mode {
                             AuthMode::SignIn => {
                                 if form.url.trim().is_empty()
                                     || form.username.trim().is_empty()
                                     || form.password.is_empty()
                                 {
-                                    form.error =
-                                        Some("Enter server URL, username, and password.".to_string());
+                                    form.error = Some(
+                                        "Enter server URL, username, and password.".to_string(),
+                                    );
                                 } else {
                                     form.submitting = true;
                                     form.error = None;
                                     spawn_login(
                                         form.url.trim().to_string(),
                                         form.username.trim().to_string(),
+                                        form.password.clone(),
+                                        cfg_path.clone(),
+                                        cfg.clone(),
+                                        tx.clone(),
+                                    );
+                                }
+                            }
+                            AuthMode::CreateOwner => {
+                                if form.url.trim().is_empty()
+                                    || form.username.trim().is_empty()
+                                    || form.password.is_empty()
+                                {
+                                    form.error = Some(
+                                        "Enter server URL, username, and password.".to_string(),
+                                    );
+                                } else if form.password != form.password_confirm {
+                                    form.error = Some("Passwords do not match.".to_string());
+                                } else {
+                                    form.submitting = true;
+                                    form.error = None;
+                                    let display_name = form.display_name.trim().to_string();
+                                    spawn_bootstrap_owner(
+                                        form.url.trim().to_string(),
+                                        form.username.trim().to_string(),
+                                        if display_name.is_empty() {
+                                            None
+                                        } else {
+                                            Some(display_name)
+                                        },
                                         form.password.clone(),
                                         cfg_path.clone(),
                                         cfg.clone(),
@@ -1086,7 +1164,9 @@ fn handle_modal_key(
                     state.modal = Some(Modal::QuickSwitcher(qs));
                     let items = state.quick_switcher_items();
                     let sel = match &state.modal {
-                        Some(Modal::QuickSwitcher(m)) => m.selected.min(items.len().saturating_sub(1)),
+                        Some(Modal::QuickSwitcher(m)) => {
+                            m.selected.min(items.len().saturating_sub(1))
+                        }
                         _ => 0,
                     };
                     state.modal = None;
@@ -1261,7 +1341,11 @@ fn handle_modal_key(
                                 client.clone(),
                                 p.prompt_id.clone(),
                                 chosen,
-                                if comment.is_empty() { None } else { Some(comment) },
+                                if comment.is_empty() {
+                                    None
+                                } else {
+                                    Some(comment)
+                                },
                                 tx.clone(),
                             );
                         }
@@ -1274,7 +1358,7 @@ fn handle_modal_key(
     }
 }
 
-fn handle_paste_event(raw: &str, state: &mut AppState) {
+fn handle_paste_event(raw: &str, state: &mut AppState, tx: &mpsc::UnboundedSender<BackendMsg>) {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let single_line = normalized.replace('\n', " ");
 
@@ -1290,8 +1374,9 @@ fn handle_paste_event(raw: &str, state: &mut AppState) {
                     form.active_field = LoginField::Username;
                 } else {
                     form.active_value_mut().push_str(pasted);
-                    if form.active_field == LoginField::Url {
-                        form.apply_invite_link_if_present();
+                    if form.active_field == LoginField::Url && !form.apply_invite_link_if_present()
+                    {
+                        spawn_claim_probe(form.url.trim().to_string(), tx.clone());
                     }
                 }
             }
@@ -1532,9 +1617,10 @@ fn submit_composer(
 fn pick_initial_channel(channels: &[ChannelView], preferred: Option<&str>) -> Option<ChannelId> {
     if let Some(pref) = preferred {
         let clean = pref.trim().trim_start_matches('#');
-        if let Some(found) = channels.iter().find(|c| {
-            c.id.as_str() == clean || channel_display_name(c).eq_ignore_ascii_case(clean)
-        }) {
+        if let Some(found) = channels
+            .iter()
+            .find(|c| c.id.as_str() == clean || channel_display_name(c).eq_ignore_ascii_case(clean))
+        {
             return Some(found.id.clone());
         }
     }
@@ -1989,6 +2075,20 @@ fn format_client_error(err: &alting_core::ClientError) -> String {
     }
 }
 
+async fn health_bootstrapped(client: &AltingClient) -> Option<bool> {
+    client.health().await.ok()?.get("bootstrapped")?.as_bool()
+}
+
+fn spawn_claim_probe(url: String, tx: mpsc::UnboundedSender<BackendMsg>) {
+    tokio::spawn(async move {
+        let bootstrapped = match AltingClient::new(&url, None) {
+            Ok(client) => health_bootstrapped(&client).await,
+            Err(_) => None,
+        };
+        let _ = tx.send(BackendMsg::ServerClaim { url, bootstrapped });
+    });
+}
+
 fn spawn_login(
     url: String,
     username: String,
@@ -2010,6 +2110,55 @@ fn spawn_login(
                 username,
                 password,
                 token_name: Some("alting-tui".to_string()),
+            })
+            .await
+        {
+            Ok(res) => {
+                cfg.url = Some(url.clone());
+                cfg.username = Some(res.principal.handle.clone());
+                cfg.token = Some(res.token.clone());
+                let _ = save_config(&cfg_path, &cfg);
+                let authed = client.with_token(res.token);
+                let _ = tx.send(BackendMsg::LoggedIn {
+                    client: authed,
+                    server_url: url,
+                    me: res.principal,
+                });
+            }
+            Err(err) => {
+                let message = sign_in_failure_message(
+                    &format_client_error(&err),
+                    ServerClaim::from_health(health_bootstrapped(&client).await),
+                );
+                let _ = tx.send(BackendMsg::LoginFailed(message));
+            }
+        }
+    });
+}
+
+fn spawn_bootstrap_owner(
+    url: String,
+    username: String,
+    display_name: Option<String>,
+    password: String,
+    cfg_path: PathBuf,
+    mut cfg: CliConfig,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    tokio::spawn(async move {
+        let client = match AltingClient::new(&url, None) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = tx.send(BackendMsg::LoginFailed(format_client_error(&err)));
+                return;
+            }
+        };
+        match client
+            .bootstrap_owner(&BootstrapOwnerRequest {
+                username,
+                password,
+                display_name,
+                email: None,
             })
             .await
         {
@@ -2270,5 +2419,87 @@ mod tests {
         assert!(text.contains("INVITE_XYZ"));
         assert!(text.contains("connection timed out"));
         assert!(text.contains("Enter join"));
+    }
+
+    #[test]
+    fn tui_renders_create_owner_modal_with_a_confirm_field() {
+        let mut state = sample_state();
+        let mut form = LoginModal::new("http://127.0.0.1:8080".to_string(), None);
+        form.set_mode(AuthMode::CreateOwner);
+        form.password = "secret".to_string();
+        form.password_confirm = "secret".to_string();
+        state.modal = Some(Modal::Login(form));
+
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let text = buffer_text(&term);
+        assert!(text.contains("[ Create owner ]"));
+        assert!(text.contains("Confirm"));
+        assert!(text.contains("Enter create owner"));
+        assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn left_and_right_cycle_through_all_three_auth_modes() {
+        let mut form = LoginModal::new("http://127.0.0.1:8080".to_string(), None);
+        form.next_mode();
+        assert_eq!(form.mode, AuthMode::CreateOwner);
+        form.next_mode();
+        assert_eq!(form.mode, AuthMode::Register);
+        form.next_mode();
+        assert_eq!(form.mode, AuthMode::SignIn);
+        form.prev_mode();
+        assert_eq!(form.mode, AuthMode::Register);
+        form.prev_mode();
+        assert_eq!(form.mode, AuthMode::CreateOwner);
+    }
+
+    #[test]
+    fn unclaimed_probe_opens_create_owner_unless_the_user_picked_a_tab() {
+        let url = "http://127.0.0.1:8080";
+        let mut fresh = LoginModal::new(url.to_string(), None);
+        fresh.apply_claim("http://other.example", Some(false));
+        assert_eq!(fresh.mode, AuthMode::SignIn);
+        fresh.apply_claim(url, Some(false));
+        assert_eq!(fresh.mode, AuthMode::CreateOwner);
+
+        let mut picked = LoginModal::new(url.to_string(), None);
+        picked.next_mode();
+        picked.prev_mode();
+        picked.apply_claim(url, Some(false));
+        assert_eq!(picked.mode, AuthMode::SignIn);
+
+        let mut joining = LoginModal::for_invite(url.to_string(), "INVITE_XYZ".to_string());
+        joining.apply_claim(url, Some(false));
+        assert_eq!(joining.mode, AuthMode::Register);
+
+        let mut claimed = LoginModal::new(url.to_string(), None);
+        claimed.apply_claim(url, Some(true));
+        claimed.apply_claim(url, None);
+        assert_eq!(claimed.mode, AuthMode::SignIn);
+    }
+
+    #[test]
+    fn sign_in_failure_on_an_unclaimed_server_says_to_create_an_owner() {
+        let unclaimed = "This server has no owner yet; create one";
+        assert_eq!(
+            sign_in_failure_message("invalid credentials", ServerClaim::Unclaimed),
+            unclaimed
+        );
+        assert_eq!(
+            sign_in_failure_message("invalid credentials", ServerClaim::Bootstrapped),
+            "invalid credentials"
+        );
+        assert_eq!(
+            sign_in_failure_message("connection refused", ServerClaim::Unknown),
+            "connection refused"
+        );
+        for claim in [
+            ServerClaim::Unclaimed,
+            ServerClaim::Bootstrapped,
+            ServerClaim::Unknown,
+        ] {
+            assert_eq!(sign_in_failure_message(unclaimed, claim), unclaimed);
+        }
     }
 }
