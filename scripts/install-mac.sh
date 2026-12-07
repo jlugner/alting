@@ -122,10 +122,66 @@ install_mac_app_prebuilt() {
   log "Installed ${APP_DIR}/Alting.app"
 }
 
+# Building Alting.app runs `xcodebuild -create-xcframework`, which needs the full
+# Xcode app (the Command Line Tools are not enough) with first-launch setup done.
+find_xcode_app() {
+  local app
+  app="$(mdfind "kMDItemCFBundleIdentifier == 'com.apple.dt.Xcode'" 2>/dev/null | head -n 1)"
+  if [[ -z "$app" && -d /Applications/Xcode.app ]]; then
+    app=/Applications/Xcode.app
+  fi
+  printf '%s' "$app"
+}
+
+ask_yes_no() {
+  # stdin is the curl pipe, so read the answer from the terminal.
+  local reply
+  { printf '%s [y/N] ' "$1" >/dev/tty; } 2>/dev/null || return 1
+  read -r reply </dev/tty || return 1
+  [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+ensure_xcode_ready() {
+  local xcode_app dev_dir active_dir
+  xcode_app="$(find_xcode_app)"
+  if [[ -z "$xcode_app" ]]; then
+    die "Alting.app needs the full Xcode app to build, and Xcode is not installed.
+  1. Install Xcode from the App Store: https://apps.apple.com/app/xcode/id497799835
+  2. Open Xcode once and let it install its components.
+  3. Re-run this installer."
+  fi
+
+  dev_dir="${xcode_app}/Contents/Developer"
+  active_dir="$(xcode-select -p 2>/dev/null || true)"
+  # Any selected Xcode (not just the one found above) is fine once first launch is done.
+  if [[ -n "$active_dir" && "$active_dir" != *CommandLineTools* ]] \
+    && xcodebuild -checkFirstLaunchStatus >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if [[ -z "$active_dir" || "$active_dir" == *CommandLineTools* ]]; then
+    warn "Alting.app needs the full Xcode app to build, and only the Command Line Tools are active."
+  else
+    warn "Xcode is installed but has not finished its first-launch setup."
+  fi
+
+  if ask_yes_no "Set up Xcode now? (requires sudo)"; then
+    sudo xcode-select -s "$dev_dir"
+    sudo xcodebuild -runFirstLaunch
+    xcodebuild -checkFirstLaunchStatus >/dev/null 2>&1 || die "Xcode setup did not finish. Open ${xcode_app} once, then re-run this installer."
+    log "Xcode is ready."
+  else
+    die "Set up Xcode, then re-run this installer:
+  1. sudo xcode-select -s \"${dev_dir}\"
+  2. sudo xcodebuild -runFirstLaunch"
+  fi
+}
+
 install_mac_app_from_source() {
   command -v cargo >/dev/null 2>&1 || die "Rust/Cargo is required to build from source."
   command -v git >/dev/null 2>&1 || die "git is required to build from source."
   command -v swift >/dev/null 2>&1 || die "Xcode / Swift toolchain is required to build Alting.app."
+  ensure_xcode_ready
 
   local tmp
   tmp="$(mktemp -d)"
