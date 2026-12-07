@@ -17,6 +17,7 @@ crossterm.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
 ratatui.workspace = true
+rpassword = "7"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

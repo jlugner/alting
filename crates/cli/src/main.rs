@@ -3,6 +3,7 @@ mod bridge;
 mod config;
 mod invite_link;
 mod mcp_stdio;
+mod secret;
 mod tui;
 mod ui_cmd;
 
@@ -43,8 +44,8 @@ enum Command {
     Bootstrap {
         #[arg(long)]
         username: String,
-        #[arg(long)]
-        password: String,
+        #[command(flatten)]
+        password: secret::PasswordArgs,
         #[arg(long)]
         display_name: Option<String>,
         #[arg(long)]
@@ -61,8 +62,8 @@ enum Command {
         invite: String,
         #[arg(long)]
         username: String,
-        #[arg(long)]
-        password: String,
+        #[command(flatten)]
+        password: secret::PasswordArgs,
         #[arg(long)]
         display_name: Option<String>,
         #[arg(long)]
@@ -72,8 +73,8 @@ enum Command {
     Login {
         #[arg(long)]
         username: String,
-        #[arg(long)]
-        password: String,
+        #[command(flatten)]
+        password: secret::PasswordArgs,
     },
     /// Show the currently authenticated principal
     Me,
@@ -279,6 +280,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             display_name,
             email,
         } => {
+            let password = secret::read_password(password, true)?;
             let res = client
                 .bootstrap_owner(&BootstrapOwnerRequest {
                     username: username.clone(),
@@ -319,6 +321,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             display_name,
             email,
         } => {
+            let password = secret::read_password(password, true)?;
             let res = client
                 .register(&RegisterRequest {
                     invite_code: invite,
@@ -337,6 +340,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::Login { username, password } => {
+            let password = secret::read_password(password, false)?;
             let res = client
                 .login(&LoginRequest {
                     username,
@@ -702,6 +706,73 @@ fn run_self_update(
         return Err(format!("update failed with status {status}").into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    fn password_args(cli: Cli) -> secret::PasswordArgs {
+        match cli.command.expect("subcommand") {
+            Command::Bootstrap { password, .. }
+            | Command::Login { password, .. }
+            | Command::Register { password, .. } => password,
+            other => panic!("unexpected command {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bootstrap_login_and_register_parse_each_password_source() {
+        let specs: &[(&str, &[&str])] = &[
+            ("bootstrap", &["--username", "dev"]),
+            ("login", &["--username", "dev"]),
+            ("register", &["--invite", "code", "--username", "dev"]),
+        ];
+        for (name, required) in specs {
+            let mut omitted = vec!["alting", *name];
+            omitted.extend_from_slice(required);
+            let args = password_args(parse(&omitted));
+            assert!(args.password.is_none(), "{name}");
+            assert!(!args.password_stdin, "{name}");
+
+            let mut with_password = omitted.clone();
+            with_password.extend(["--password", "secret"]);
+            let args = password_args(parse(&with_password));
+            assert_eq!(args.password.as_deref(), Some("secret"), "{name}");
+            assert!(!args.password_stdin, "{name}");
+
+            let mut with_stdin = omitted;
+            with_stdin.push("--password-stdin");
+            let args = password_args(parse(&with_stdin));
+            assert!(args.password.is_none(), "{name}");
+            assert!(args.password_stdin, "{name}");
+
+            let mut both = with_password;
+            both.push("--password-stdin");
+            assert!(
+                Cli::try_parse_from(&both).is_err(),
+                "{name} should reject both password sources"
+            );
+        }
+    }
+
+    #[test]
+    fn password_command_long_help_mentions_shell_history() {
+        for name in ["bootstrap", "login", "register"] {
+            let mut cmd = Cli::command();
+            let sub = cmd.find_subcommand_mut(name).expect(name);
+            let help = sub.render_long_help().to_string();
+            assert!(
+                help.contains("shell history"),
+                "{name} long help missing shell history:\n{help}"
+            );
+        }
+    }
 }
 
 fn save_auth(
