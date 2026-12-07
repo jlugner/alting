@@ -124,6 +124,7 @@ async fn local_attachments_acl_limits_avatars_and_attachment_only_messages() {
     let health = anon.health().await.unwrap();
     assert_eq!(health["storage_backend"], "local");
     assert_eq!(health["max_upload_bytes"], 2048);
+    assert_eq!(health["bootstrapped"], false);
 
     let boot = anon
         .bootstrap_owner(&BootstrapOwnerRequest {
@@ -496,6 +497,7 @@ async fn s3_sigv4_blob_store_roundtrip_and_server_integration() {
     let anon = AltingClient::new(&base_url, None).unwrap();
     let health = anon.health().await.unwrap();
     assert_eq!(health["storage_backend"], "s3");
+    assert_eq!(health["bootstrapped"], false);
 
     let boot = anon
         .bootstrap_owner(&BootstrapOwnerRequest {

@@ -115,6 +115,16 @@ pub async fn append_event(
     })
 }
 
+pub async fn workspace_bootstrapped<'e, E>(executor: E) -> Result<bool, AppError>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let row = sqlx::query("SELECT EXISTS(SELECT 1 FROM human_accounts) AS bootstrapped")
+        .fetch_one(executor)
+        .await?;
+    Ok(row.try_get("bootstrapped")?)
+}
+
 pub async fn current_head_seq(pool: &SqlitePool) -> Result<i64, AppError> {
     let row = sqlx::query("SELECT COALESCE(MAX(seq), 0) AS head_seq FROM events")
         .fetch_one(pool)
