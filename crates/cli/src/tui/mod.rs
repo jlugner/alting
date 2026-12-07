@@ -114,6 +114,7 @@ enum BackendMsg {
 
 struct TerminalGuard {
     mouse_enabled: bool,
+    restore_screen: bool,
 }
 
 impl TerminalGuard {
@@ -126,12 +127,26 @@ impl TerminalGuard {
         }
         Ok(Self {
             mouse_enabled: enable_mouse,
+            restore_screen: true,
         })
+    }
+
+    fn handoff_to_relaunch(&mut self) {
+        self.restore_screen = false;
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        if self.mouse_enabled {
+            let _ = execute!(stdout, DisableMouseCapture);
+        }
+        let _ = execute!(stdout, DisableBracketedPaste);
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        if !self.restore_screen {
+            return;
+        }
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
         if self.mouse_enabled {
@@ -161,7 +176,7 @@ pub async fn run_tui(
         default_hook(info);
     }));
 
-    let _guard = TerminalGuard::enter(!args.no_mouse)?;
+    let mut guard = TerminalGuard::enter(!args.no_mouse)?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -269,13 +284,15 @@ pub async fn run_tui(
     if let Some(h) = ws_handle {
         h.abort();
     }
-    if let Some(session) = &state.update {
-        if matches!(
-            session.phase,
-            crate::self_update::UpdatePhase::Succeeded { ticks_left: 0, .. }
-        ) {
-            return Ok(TuiExit::Relaunch(session.relaunch_exe.clone()));
-        }
+    let relaunch = state.update.as_ref().and_then(|session| {
+        session
+            .relaunch_due(std::time::Instant::now())
+            .then(|| session.relaunch_exe.clone())
+    });
+    drop(terminal);
+    if let Some(exe) = relaunch {
+        guard.handoff_to_relaunch();
+        return Ok(TuiExit::Relaunch(exe));
     }
     Ok(TuiExit::Quit)
 }

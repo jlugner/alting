@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use unicode_width::UnicodeWidthStr;
 
@@ -25,7 +26,7 @@ pub fn supports_truecolor(colorterm: Option<&str>) -> bool {
 }
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const SUCCESS_HOLD_TICKS: u8 = 4;
+pub const SUCCESS_HOLD: Duration = Duration::from_millis(1500);
 const LOG_LIMIT: usize = 200;
 const FAILURE_TAIL: usize = 8;
 
@@ -45,7 +46,7 @@ pub enum UpdatePhase {
     },
     Succeeded {
         version: Option<String>,
-        ticks_left: u8,
+        hold_until: Instant,
     },
     Failed {
         message: String,
@@ -214,6 +215,10 @@ impl UpdateSession {
     }
 
     pub fn finish(&mut self, ok: bool, detail: String) {
+        self.finish_at(ok, detail, Instant::now());
+    }
+
+    pub fn finish_at(&mut self, ok: bool, detail: String, now: Instant) {
         if !matches!(self.phase, UpdatePhase::Running { .. }) {
             return;
         }
@@ -221,7 +226,7 @@ impl UpdateSession {
             let output = self.log.join("\n");
             self.phase = UpdatePhase::Succeeded {
                 version: version_from_installer_output(&output),
-                ticks_left: SUCCESS_HOLD_TICKS,
+                hold_until: now + SUCCESS_HOLD,
             };
         } else {
             self.phase = UpdatePhase::Failed {
@@ -232,12 +237,17 @@ impl UpdateSession {
     }
 
     pub fn tick(&mut self) -> bool {
+        self.tick_at(Instant::now())
+    }
+
+    pub fn tick_at(&mut self, now: Instant) -> bool {
         self.frame = self.frame.wrapping_add(1);
-        match &mut self.phase {
-            UpdatePhase::Succeeded { ticks_left, .. } => {
-                *ticks_left = ticks_left.saturating_sub(1);
-                *ticks_left == 0
-            }
+        self.relaunch_due(now)
+    }
+
+    pub fn relaunch_due(&self, now: Instant) -> bool {
+        match self.phase {
+            UpdatePhase::Succeeded { hold_until, .. } => now >= hold_until,
             _ => false,
         }
     }
@@ -387,26 +397,23 @@ Compiling alting v0.1.10
         );
         session.push_line("cargo noise".into());
         session.push_line("==> Done! Installed: alting 0.1.11".into());
-        session.finish(true, String::new());
+        let finished = Instant::now();
+        session.finish_at(true, String::new(), finished);
         assert_eq!(
             session.phase,
             UpdatePhase::Succeeded {
                 version: Some("v0.1.11".into()),
-                ticks_left: 4,
+                hold_until: finished + SUCCESS_HOLD,
             }
         );
+        assert_eq!(SUCCESS_HOLD, Duration::from_millis(1500));
         assert_eq!(
             reloading_message(Some("v0.1.11")).as_str(),
             "updated to v0.1.11, reloading..."
         );
-        assert!(!session.tick());
-        assert!(!session.tick());
-        assert!(!session.tick());
-        assert!(session.tick());
-        assert!(matches!(
-            session.phase,
-            UpdatePhase::Succeeded { ticks_left: 0, .. }
-        ));
+        assert!(!session.tick_at(finished + Duration::from_millis(1499)));
+        assert!(session.tick_at(finished + SUCCESS_HOLD));
+        assert!(session.relaunch_due(finished + SUCCESS_HOLD));
     }
 
     #[test]
