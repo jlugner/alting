@@ -81,9 +81,17 @@ A new server has no owner until you bootstrap one.
 alting bootstrap --url http://127.0.0.1:8080 --username dev
 ```
 
-This prompts for the password with no echo and asks you to confirm it. The password is not in shell history. Scripts can pass `--password-stdin` and one line on stdin. `--password` still works and lands in shell history.
+The command prompts for the password with no echo and asks you to confirm it. The password is not written to shell history.
 
-`alting login` prompts once. `alting register` confirms. The TUI Create owner tab appears for an unclaimed server. A failed sign-in on that server says `this server has no owner yet; create one`.
+For a script, pass one line on stdin:
+
+```bash
+printf '%s\n' "$ALTING_PASSWORD" | alting bootstrap --url http://127.0.0.1:8080 --username dev --password-stdin
+```
+
+`--password` still works. It is saved in shell history.
+
+`alting login` prompts once. `alting register` confirms. The TUI sign-in screen has a Create owner tab. On an unclaimed server, a failed sign-in says `this server has no owner yet; create one`.
 
 Expose privately to your devices over Tailscale HTTPS with:
 
