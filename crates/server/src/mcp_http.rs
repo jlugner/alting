@@ -57,6 +57,7 @@ impl ChatBackend for InProcessBackend {
         Box::pin(async move {
             service::svc_list_channels(&self.state, &self.auth)
                 .await
+                .map(|listed| listed.channels)
                 .map_err(map_err)
         })
     }

@@ -12,8 +12,9 @@ use crate::AppState;
 use alting_protocol::{
     AckEventsRequest, AckEventsResponse, AgentConfigView, ChannelId, ChannelKind, ChannelView,
     CreateChannelRequest, CreatePromptRequest, InteractivePromptView, ListMessagesQuery,
-    ListMessagesResponse, ListPinsResponse, MessageBlock, MessageId, MessageView, PrincipalId,
-    PrincipalKind, PrincipalView, PromptId, PromptOption, PromptResolution, PromptStatus,
+    ListMessagesResponse, ListPinsResponse, MarkReadResponse, MessageBlock, MessageId, MessageView,
+    PrincipalId, PrincipalKind, PrincipalView, PromptId, PromptOption, PromptResolution,
+    PromptStatus,
     PromptStyle, ResolvePromptRequest, SearchHit, SearchQuery, SearchResponse, SendMessageRequest,
     TokenScope, UpdateAgentRequest, UpdateMessageRequest, WaitEventsQuery, WaitEventsResponse,
     WakeTrigger,
@@ -260,10 +261,15 @@ pub async fn svc_list_principals(
     Ok(principals)
 }
 
+pub struct ChannelList {
+    pub channels: Vec<ChannelView>,
+    pub head_seq: i64,
+}
+
 pub async fn svc_list_channels(
     state: &AppState,
     auth: &AuthPrincipal,
-) -> Result<Vec<ChannelView>, AppError> {
+) -> Result<ChannelList, AppError> {
     auth.require_scope(TokenScope::MessagesRead)?;
 
     let include_public = match auth.kind {
@@ -274,6 +280,7 @@ pub async fn svc_list_channels(
         }
     };
 
+    let mut tx = state.pool.begin().await?;
     let rows = if include_public {
         sqlx::query(
             "SELECT
@@ -288,7 +295,20 @@ pub async fn svc_list_channels(
                     '@' || ?
                 ) ELSE c.name END AS name,
                 c.topic, c.description, c.is_archived, c.created_by, c.created_at,
-                CASE WHEN cm.principal_id IS NOT NULL THEN 1 ELSE 0 END AS is_member
+                CASE WHEN cm.principal_id IS NOT NULL THEN 1 ELSE 0 END AS is_member,
+                COALESCE(cm.last_read_seq, 0) AS last_read_seq,
+                (
+                    SELECT COUNT(*)
+                    FROM events e
+                    INNER JOIN messages m
+                      ON m.id = json_extract(e.payload_json, '$.id')
+                    WHERE e.channel_id = c.id
+                      AND e.event_type = 'message.created'
+                      AND e.thread_root_id IS NULL
+                      AND e.actor_id != ?
+                      AND e.seq > COALESCE(cm.last_read_seq, 0)
+                      AND m.deleted_at IS NULL
+                ) AS unread_count
              FROM channels c
              LEFT JOIN channel_members cm
                ON cm.channel_id = c.id AND cm.principal_id = ?
@@ -298,7 +318,8 @@ pub async fn svc_list_channels(
         .bind(auth.principal_id.as_str())
         .bind(&auth.handle)
         .bind(auth.principal_id.as_str())
-        .fetch_all(&state.pool)
+        .bind(auth.principal_id.as_str())
+        .fetch_all(&mut *tx)
         .await?
     } else {
         sqlx::query(
@@ -314,7 +335,20 @@ pub async fn svc_list_channels(
                     '@' || ?
                 ) ELSE c.name END AS name,
                 c.topic, c.description, c.is_archived, c.created_by, c.created_at,
-                1 AS is_member
+                1 AS is_member,
+                COALESCE(cm.last_read_seq, 0) AS last_read_seq,
+                (
+                    SELECT COUNT(*)
+                    FROM events e
+                    INNER JOIN messages m
+                      ON m.id = json_extract(e.payload_json, '$.id')
+                    WHERE e.channel_id = c.id
+                      AND e.event_type = 'message.created'
+                      AND e.thread_root_id IS NULL
+                      AND e.actor_id != ?
+                      AND e.seq > COALESCE(cm.last_read_seq, 0)
+                      AND m.deleted_at IS NULL
+                ) AS unread_count
              FROM channels c
              JOIN channel_members cm
                ON cm.channel_id = c.id AND cm.principal_id = ?
@@ -323,15 +357,81 @@ pub async fn svc_list_channels(
         .bind(auth.principal_id.as_str())
         .bind(&auth.handle)
         .bind(auth.principal_id.as_str())
-        .fetch_all(&state.pool)
+        .bind(auth.principal_id.as_str())
+        .fetch_all(&mut *tx)
         .await?
     };
+
+    let head_row = sqlx::query("SELECT COALESCE(MAX(seq), 0) AS head_seq FROM events")
+        .fetch_one(&mut *tx)
+        .await?;
+    let head_seq: i64 = head_row.try_get("head_seq")?;
+    tx.commit().await?;
 
     let mut channels = Vec::with_capacity(rows.len());
     for row in rows {
         channels.push(channel_view_from_row(&row)?);
     }
-    Ok(channels)
+    Ok(ChannelList { channels, head_seq })
+}
+
+pub async fn svc_mark_channel_read(
+    state: &AppState,
+    auth: &AuthPrincipal,
+    channel_ref: &str,
+) -> Result<MarkReadResponse, AppError> {
+    auth.require_scope(TokenScope::MessagesRead)?;
+    let channel_id = resolve_channel_id(state, channel_ref).await?;
+    if !can_access_channel(&state.pool, auth, &channel_id).await? {
+        return Err(AppError::Forbidden(
+            "you do not have access to this channel".to_string(),
+        ));
+    }
+
+    let now = now_millis();
+    sqlx::query(
+        "INSERT OR IGNORE INTO channel_members (channel_id, principal_id, role, joined_at)
+         VALUES (?, ?, 'member', ?)",
+    )
+    .bind(channel_id.as_str())
+    .bind(auth.principal_id.as_str())
+    .bind(now)
+    .execute(&state.pool)
+    .await?;
+
+    let seq_row = sqlx::query(
+        "SELECT COALESCE(MAX(seq), 0) AS seq
+         FROM events
+         WHERE channel_id = ? AND event_type = 'message.created'",
+    )
+    .bind(channel_id.as_str())
+    .fetch_one(&state.pool)
+    .await?;
+    let seq: i64 = seq_row.try_get("seq")?;
+
+    sqlx::query(
+        "UPDATE channel_members
+         SET last_read_seq = MAX(last_read_seq, ?)
+         WHERE channel_id = ? AND principal_id = ?",
+    )
+    .bind(seq)
+    .bind(channel_id.as_str())
+    .bind(auth.principal_id.as_str())
+    .execute(&state.pool)
+    .await?;
+
+    let stored = sqlx::query(
+        "SELECT last_read_seq FROM channel_members WHERE channel_id = ? AND principal_id = ?",
+    )
+    .bind(channel_id.as_str())
+    .bind(auth.principal_id.as_str())
+    .fetch_one(&state.pool)
+    .await?;
+
+    Ok(MarkReadResponse {
+        channel_id,
+        last_read_seq: stored.try_get("last_read_seq")?,
+    })
 }
 
 pub async fn svc_open_dm(
@@ -357,7 +457,9 @@ pub async fn svc_open_dm(
             EXISTS(
                 SELECT 1 FROM channel_members cm
                 WHERE cm.channel_id = c.id AND cm.principal_id = ?
-            ) AS is_member
+            ) AS is_member,
+            0 AS last_read_seq,
+            0 AS unread_count
          FROM channels c
          WHERE c.dm_key = ?",
     )
@@ -431,6 +533,8 @@ pub async fn svc_open_dm(
         is_member: true,
         created_by: auth.principal_id.clone(),
         created_at: now,
+        last_read_seq: 0,
+        unread_count: 0,
     };
 
     let event = append_event(
@@ -516,6 +620,8 @@ pub async fn svc_create_channel(
         is_member: true,
         created_by: auth.principal_id.clone(),
         created_at: now,
+        last_read_seq: 0,
+        unread_count: 0,
     };
 
     let event = append_event(

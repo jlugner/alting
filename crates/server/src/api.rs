@@ -13,8 +13,9 @@ use alting_protocol::{
     CreateAgentResponse, CreateChannelRequest, CreateInviteRequest, CreateInviteResponse,
     CreatePromptRequest, InteractivePromptView, InviteView, ListAgentsResponse,
     ListChannelsResponse, ListMessagesQuery, ListMessagesResponse, ListPinsResponse,
-    ListPrincipalsResponse, LoginRequest, MessageId, MessageView, OpenDmRequest, PrincipalId,
-    PrincipalKind, PrincipalView, PromptId, ReactionRequest, RegisterRequest, ReleaseManifestView,
+    ListPrincipalsResponse, LoginRequest, MarkReadResponse, MessageId, MessageView,
+    OpenDmRequest, PrincipalId, PrincipalKind, PrincipalView, PromptId, ReactionRequest,
+    RegisterRequest, ReleaseManifestView,
     ResolvePromptRequest, SearchQuery, SearchResponse, SendMessageRequest, SetActivityRequest,
     ThreadResponse, TokenScope, UpdateAgentRequest, UpdateMessageRequest, UpdateProfileRequest,
     WaitEventsQuery, WaitEventsResponse,
@@ -50,7 +51,7 @@ async fn load_channel_view_tx(
 ) -> Result<ChannelView, AppError> {
     let row = sqlx::query(
         "SELECT id, kind, name, topic, description, is_archived, created_by, created_at,
-                1 AS is_member
+                1 AS is_member, 0 AS last_read_seq, 0 AS unread_count
          FROM channels
          WHERE id = ?",
     )
@@ -970,8 +971,20 @@ pub async fn list_channels(
     State(state): State<AppState>,
     auth: AuthPrincipal,
 ) -> Result<Json<ListChannelsResponse>, AppError> {
-    let channels = service::svc_list_channels(&state, &auth).await?;
-    Ok(Json(ListChannelsResponse { channels }))
+    let listed = service::svc_list_channels(&state, &auth).await?;
+    Ok(Json(ListChannelsResponse {
+        channels: listed.channels,
+        head_seq: listed.head_seq,
+    }))
+}
+
+pub async fn mark_channel_read(
+    State(state): State<AppState>,
+    auth: AuthPrincipal,
+    Path(channel_ref): Path<String>,
+) -> Result<Json<MarkReadResponse>, AppError> {
+    let marked = service::svc_mark_channel_read(&state, &auth, &channel_ref).await?;
+    Ok(Json(marked))
 }
 
 pub async fn create_channel(

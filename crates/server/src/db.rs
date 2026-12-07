@@ -277,6 +277,9 @@ pub fn channel_view_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ChannelVie
             .parse()
             .map_err(|e| AppError::Internal(format!("invalid created_by: {e}")))?,
         created_at: row.try_get("created_at")?,
+        last_read_seq: row.try_get("last_read_seq")?,
+        unread_count: u64::try_from(row.try_get::<i64, _>("unread_count")?)
+            .map_err(|e| AppError::Internal(format!("invalid unread_count: {e}")))?,
     })
 }
 

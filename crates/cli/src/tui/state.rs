@@ -775,6 +775,9 @@ pub struct AppState {
     pub agents: Vec<AgentConfigView>,
     pub principals: Vec<PrincipalView>,
     pub unread_counts: HashMap<ChannelId, usize>,
+    unread_applied_through: i64,
+    unread_synced: bool,
+    unread_bumps: Vec<(ChannelId, i64)>,
 
     pub selected_channel_id: Option<ChannelId>,
     pub sidebar_index: usize,
@@ -831,6 +834,9 @@ impl AppState {
             agents: Vec::new(),
             principals: Vec::new(),
             unread_counts: HashMap::new(),
+            unread_applied_through: 0,
+            unread_synced: false,
+            unread_bumps: Vec::new(),
             selected_channel_id: None,
             sidebar_index: 0,
             sidebar_visible: true,
@@ -1278,7 +1284,7 @@ impl AppState {
             "message.created" | "message.updated" => {
                 if let Ok(msg) = serde_json::from_value::<MessageView>(event.payload) {
                     let is_new = event.event_type == "message.created";
-                    self.upsert_message(msg, is_new);
+                    self.upsert_message(msg, is_new, event.seq);
                 }
             }
             "message.deleted" => {
@@ -1351,15 +1357,70 @@ impl AppState {
         }
     }
 
-    pub fn upsert_message(&mut self, msg: MessageView, is_new: bool) {
-        let selected_ch = self.selected_channel_id.as_ref();
-
-        if is_new && msg.thread_root_id.is_none() {
-            let is_mine = self.me.as_ref().map(|m| m.id == msg.author.id).unwrap_or(false);
-            if !is_mine && selected_ch != Some(&msg.channel_id) {
-                *self.unread_counts.entry(msg.channel_id.clone()).or_insert(0) += 1;
+    pub fn install_unread_snapshot(&mut self, channels: &[ChannelView], head_seq: i64) {
+        self.unread_counts.clear();
+        for channel in channels {
+            if channel.unread_count == 0 {
+                continue;
+            }
+            if self.selected_channel_id.as_ref() == Some(&channel.id) {
+                continue;
+            }
+            self.unread_counts.insert(
+                channel.id.clone(),
+                usize::try_from(channel.unread_count).unwrap_or(usize::MAX),
+            );
+        }
+        let bumps = std::mem::take(&mut self.unread_bumps);
+        self.unread_applied_through = head_seq;
+        self.unread_synced = true;
+        for (channel_id, seq) in bumps {
+            if seq > head_seq && self.selected_channel_id.as_ref() != Some(&channel_id) {
+                *self.unread_counts.entry(channel_id.clone()).or_insert(0) += 1;
+                self.unread_bumps.push((channel_id, seq));
             }
         }
+    }
+
+    pub fn clear_local_unread(&mut self, channel_id: &ChannelId) {
+        self.unread_counts.remove(channel_id);
+        self.unread_bumps.retain(|(id, _)| id != channel_id);
+    }
+
+    pub fn should_mark_open_channel_read(&self, event: &EventEnvelope) -> bool {
+        if !self.unread_synced || event.event_type != "message.created" {
+            return false;
+        }
+        if event.seq <= self.unread_applied_through {
+            return false;
+        }
+        match (&self.selected_channel_id, &event.channel_id) {
+            (Some(selected), Some(channel)) => selected == channel,
+            _ => false,
+        }
+    }
+
+    fn note_unread(&mut self, channel_id: ChannelId, event_seq: i64) {
+        if !self.unread_synced || event_seq > self.unread_applied_through {
+            self.unread_bumps.push((channel_id.clone(), event_seq));
+        }
+        if self.unread_synced && event_seq > self.unread_applied_through {
+            *self.unread_counts.entry(channel_id).or_insert(0) += 1;
+        }
+    }
+
+    pub fn upsert_message(&mut self, msg: MessageView, is_new: bool, event_seq: i64) {
+        let is_open = self.selected_channel_id.as_ref() == Some(&msg.channel_id);
+        let is_mine = self
+            .me
+            .as_ref()
+            .map(|me| me.id == msg.author.id)
+            .unwrap_or(false);
+        if counts_as_unread(is_new, is_mine, is_open, msg.thread_root_id.is_some()) {
+            self.note_unread(msg.channel_id.clone(), event_seq);
+        }
+
+        let selected_ch = self.selected_channel_id.as_ref();
 
         // Update active thread replies or root
         if let Some(ref root_id) = msg.thread_root_id {
@@ -1477,6 +1538,15 @@ impl AppState {
             }
         }
     }
+}
+
+pub fn counts_as_unread(
+    is_new: bool,
+    is_mine: bool,
+    is_open_channel: bool,
+    is_thread_reply: bool,
+) -> bool {
+    is_new && !is_mine && !is_open_channel && !is_thread_reply
 }
 
 pub fn channel_display_name(ch: &ChannelView) -> String {
@@ -1625,6 +1695,8 @@ mod tests {
             is_member: true,
             created_by: PrincipalId::new_human(),
             created_at: 0,
+            last_read_seq: 0,
+            unread_count: 0,
         }
     }
 
@@ -1772,5 +1844,115 @@ mod tests {
             InviteModal::Failed { message: got } => assert_eq!(got, message),
             _ => panic!("failed invite keeps the server message"),
         }
+    }
+
+    fn person(handle: &str) -> PrincipalView {
+        PrincipalView {
+            id: PrincipalId::new_human(),
+            kind: PrincipalKind::Human,
+            handle: handle.to_string(),
+            display_name: handle.to_string(),
+            avatar_url: None,
+            bio: String::new(),
+            owner_human_id: None,
+            created_at: 0,
+        }
+    }
+
+    fn message(channel_id: &ChannelId, author: &PrincipalView, body: &str) -> MessageView {
+        MessageView {
+            id: MessageId::new(),
+            channel_id: channel_id.clone(),
+            thread_root_id: None,
+            author: author.clone(),
+            client_nonce: None,
+            body: body.to_string(),
+            blocks: Vec::new(),
+            reactions: Vec::new(),
+            reply_count: 0,
+            last_reply_at: None,
+            edited_at: None,
+            created_at: 1,
+        }
+    }
+
+    fn created(seq: i64, msg: &MessageView) -> EventEnvelope {
+        EventEnvelope {
+            seq,
+            event_type: "message.created".to_string(),
+            channel_id: Some(msg.channel_id.clone()),
+            thread_root_id: msg.thread_root_id.clone(),
+            actor_id: msg.author.id.clone(),
+            payload: serde_json::to_value(msg).unwrap(),
+            created_at: msg.created_at,
+        }
+    }
+
+    #[test]
+    fn counts_as_unread_skips_own_open_and_thread_messages() {
+        assert!(counts_as_unread(true, false, false, false));
+        assert!(!counts_as_unread(false, false, false, false));
+        assert!(!counts_as_unread(true, true, false, false));
+        assert!(!counts_as_unread(true, false, true, false));
+        assert!(!counts_as_unread(true, false, false, true));
+    }
+
+    #[test]
+    fn replay_after_a_fresh_load_does_not_bring_read_messages_back() {
+        let me = person("jesper");
+        let alice = person("alice");
+        let mut dm = channel(Some("@alice"));
+        dm.kind = ChannelKind::Dm;
+        dm.unread_count = 5;
+        dm.last_read_seq = 0;
+        let mut state = AppState::new("http://127.0.0.1".to_string());
+        state.me = Some(me.clone());
+        state.selected_channel_id = Some(ChannelId::new());
+
+        for seq in 1..=5 {
+            let msg = message(&dm.id, &alice, "ping");
+            state.apply_event(created(seq, &msg));
+        }
+        assert!(state.unread_counts.is_empty());
+
+        state.install_unread_snapshot(std::slice::from_ref(&dm), 5);
+        assert_eq!(state.unread_counts.get(&dm.id).copied(), Some(5));
+
+        for seq in 1..=5 {
+            let msg = message(&dm.id, &alice, "ping");
+            state.apply_event(created(seq, &msg));
+        }
+        assert_eq!(state.unread_counts.get(&dm.id).copied(), Some(5));
+
+        let mine = message(&dm.id, &me, "mine");
+        state.apply_event(created(6, &mine));
+        assert_eq!(state.unread_counts.get(&dm.id).copied(), Some(5));
+
+        let mut reply = message(&dm.id, &alice, "thread");
+        reply.thread_root_id = Some(MessageId::new());
+        state.apply_event(created(7, &reply));
+        assert_eq!(state.unread_counts.get(&dm.id).copied(), Some(5));
+
+        let live = message(&dm.id, &alice, "after");
+        state.apply_event(created(8, &live));
+        assert_eq!(state.unread_counts.get(&dm.id).copied(), Some(6));
+
+        state.selected_channel_id = Some(dm.id.clone());
+        let while_open = message(&dm.id, &alice, "looking");
+        let open_event = created(9, &while_open);
+        assert!(state.should_mark_open_channel_read(&open_event));
+        state.apply_event(open_event);
+        assert_eq!(state.unread_counts.get(&dm.id).copied(), Some(6));
+
+        state.clear_local_unread(&dm.id);
+        dm.unread_count = 0;
+        dm.last_read_seq = 9;
+        state.selected_channel_id = Some(ChannelId::new());
+        state.install_unread_snapshot(std::slice::from_ref(&dm), 9);
+        for seq in 1..=9 {
+            let msg = message(&dm.id, &alice, "old");
+            state.apply_event(created(seq, &msg));
+        }
+        assert_eq!(state.unread_counts.get(&dm.id).copied(), None);
     }
 }

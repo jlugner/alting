@@ -117,6 +117,10 @@ pub struct ChannelView {
     pub is_member: bool,
     pub created_by: PrincipalId,
     pub created_at: i64,
+    #[serde(default)]
+    pub last_read_seq: i64,
+    #[serde(default)]
+    pub unread_count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

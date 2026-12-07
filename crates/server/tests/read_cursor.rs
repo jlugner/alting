@@ -22,9 +22,7 @@ async fn spawn_test_server() -> (String, TempDir) {
 }
 
 fn channel_unread(channels: &Value, name: &str) -> u64 {
-    let channels = channels["channels"]
-        .as_array()
-        .expect("channels array");
+    let channels = channels["channels"].as_array().expect("channels array");
     let channel = channels
         .iter()
         .find(|channel| channel["name"].as_str() == Some(name))
@@ -100,7 +98,7 @@ async fn read_state_persists_across_a_fresh_client_load() {
         })
         .await
         .unwrap();
-    let alice = anon.with_token(alice_reg.token);
+    let alice = anon.with_token(alice_reg.token.clone());
 
     let dm = owner.open_dm("alice").await.unwrap();
     for n in 1..=5 {
@@ -203,4 +201,42 @@ async fn read_state_persists_across_a_fresh_client_load() {
     mark_read(&base_url, &fresh_login.token, &dm_id).await;
     let cleared_again = fresh_channels(&base_url, &fresh_login.token).await;
     assert_eq!(channel_unread(&cleared_again, "@alice"), 0);
+
+    let owner = anon.with_token(fresh_login.token.clone());
+    let random = owner
+        .create_channel(&alting_protocol::CreateChannelRequest {
+            name: "random".to_string(),
+            kind: alting_protocol::ChannelKind::Public,
+            topic: None,
+            description: None,
+        })
+        .await
+        .unwrap();
+    owner
+        .send_message(random.id.as_str(), &send("owners only", None))
+        .await
+        .unwrap();
+    alice
+        .send_message(random.id.as_str(), &send("alice in public", None))
+        .await
+        .unwrap();
+    let public_before = fresh_channels(&base_url, &fresh_login.token).await;
+    assert_eq!(channel_unread(&public_before, "random"), 1);
+    mark_read(&base_url, &fresh_login.token, random.id.as_str()).await;
+    let public_after = fresh_channels(&base_url, &fresh_login.token).await;
+    assert_eq!(channel_unread(&public_after, "random"), 0);
+
+    let alice_before = fresh_channels(&base_url, &alice_reg.token).await;
+    assert_eq!(channel_unread(&alice_before, "random"), 1);
+    mark_read(&base_url, &alice_reg.token, random.id.as_str()).await;
+    let alice_login = anon
+        .login(&LoginRequest {
+            username: "alice".to_string(),
+            password: "alice-password-123".to_string(),
+            token_name: Some("fresh-alice".to_string()),
+        })
+        .await
+        .unwrap();
+    let alice_after = fresh_channels(&base_url, &alice_login.token).await;
+    assert_eq!(channel_unread(&alice_after, "random"), 0);
 }
