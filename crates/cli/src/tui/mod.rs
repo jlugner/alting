@@ -94,6 +94,7 @@ enum BackendMsg {
     },
     WsResyncNeeded,
     Toast(String, bool),
+    UpdateAvailable(Option<String>),
 }
 
 struct TerminalGuard {
@@ -184,6 +185,7 @@ pub async fn run_tui(
 
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    spawn_update_checker(tx.clone());
 
     loop {
         state.expire_ephemeral();
@@ -398,8 +400,37 @@ fn handle_backend_msg(
             }
             state.set_toast(msg, is_err);
         }
+        BackendMsg::UpdateAvailable(tag) => {
+            state.available_update = tag;
+        }
     }
     let _ = (cfg_path, cfg);
+}
+
+fn spawn_update_checker(tx: mpsc::UnboundedSender<BackendMsg>) {
+    if crate::update_check::checks_disabled(std::env::var("ALTING_NO_UPDATE_CHECK").ok().as_deref())
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(crate::update_check::CHECK_INTERVAL);
+        loop {
+            interval.tick().await;
+            match crate::update_check::check_release(env!("CARGO_PKG_VERSION")).await {
+                crate::update_check::ReleaseCheck::Newer(tag) => {
+                    if tx.send(BackendMsg::UpdateAvailable(Some(tag))).is_err() {
+                        break;
+                    }
+                }
+                crate::update_check::ReleaseCheck::Current => {
+                    if tx.send(BackendMsg::UpdateAvailable(None)).is_err() {
+                        break;
+                    }
+                }
+                crate::update_check::ReleaseCheck::Unavailable => {}
+            }
+        }
+    });
 }
 
 fn handle_key_event(
@@ -2270,5 +2301,24 @@ mod tests {
         assert!(text.contains("INVITE_XYZ"));
         assert!(text.contains("connection timed out"));
         assert!(text.contains("Enter join"));
+    }
+
+    #[test]
+    fn footer_shows_update_hint_only_when_a_newer_release_is_known() {
+        let mut state = sample_state();
+        let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let current = buffer_text(&term);
+        assert!(!current.contains("available, press U"));
+
+        state.available_update = Some("v0.1.9".to_string());
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        assert!(buffer_text(&term).contains("update v0.1.9 available, press U"));
+
+        state.set_toast("Signed in", false);
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let toast = buffer_text(&term);
+        assert!(toast.contains("Signed in"));
+        assert!(!toast.contains("available, press U"));
     }
 }

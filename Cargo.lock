@@ -19,7 +19,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "alting"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "alting-core",
  "alting-mcp",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "alting-core"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "alting-protocol",
  "alting-server",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "alting-mcp"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "alting-protocol",
  "serde",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "alting-protocol"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "alting-server"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "alting-core",
  "alting-mcp",
@@ -3554,7 +3554,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.1.8"
+version = "0.1.10"
 
 [[package]]
 name = "yoke"

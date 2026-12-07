@@ -1086,6 +1086,15 @@ fn draw_footer(frame: &mut Frame, state: &AppState, area: Rect) {
         return;
     }
 
+    if let Some(tag) = &state.available_update {
+        let hint = crate::update_check::update_available_hint(tag);
+        frame.render_widget(
+            Paragraph::new(Span::styled(format!(" {hint}"), Style::default().fg(WARN_COLOR))),
+            area,
+        );
+        return;
+    }
+
     let hint = match state.focus {
         FocusPane::Composer | FocusPane::InspectorComposer => {
             " INSERT  ·  Enter send  ·  Esc navigate  ·  Ctrl+K jump  ·  Ctrl+B sidebar  ·  Ctrl+C quit"

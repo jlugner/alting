@@ -5,6 +5,7 @@ mod invite_link;
 mod mcp_stdio;
 mod tui;
 mod ui_cmd;
+mod update_check;
 
 use alting_core::AltingClient;
 use alting_protocol::{
