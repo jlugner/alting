@@ -3095,6 +3095,44 @@ mod tests {
         assert_eq!(state.composer.text, "hello @agy ");
     }
 
+    #[tokio::test]
+    async fn composer_enter_with_alt_or_shift_inserts_newline_and_plain_enter_sends() {
+        let mut state = sample_state();
+        state.focus = FocusPane::Composer;
+        let client = AltingClient::new("http://127.0.0.1:9", None).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel::<BackendMsg>();
+        handle_composer_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &mut state,
+            &client,
+            &tx,
+        );
+        // ESC CR or CSI 13;3u
+        handle_composer_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            &mut state,
+            &client,
+            &tx,
+        );
+        assert_eq!(state.composer.text, "a\n");
+        // CSI 13;2u
+        handle_composer_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            &mut state,
+            &client,
+            &tx,
+        );
+        assert_eq!(state.composer.text, "a\n\n");
+        // bare CR
+        handle_composer_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &client,
+            &tx,
+        );
+        assert!(state.composer.text.is_empty());
+    }
+
     #[test]
     fn tui_renders_help_and_quick_switcher_modals() {
         let mut state = sample_state();
