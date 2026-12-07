@@ -3,6 +3,7 @@ mod bridge;
 mod config;
 mod invite_link;
 mod mcp_stdio;
+mod self_update;
 mod tui;
 mod ui_cmd;
 mod update_check;
@@ -645,10 +646,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bench::run_bench_command(client, args).await?;
         }
         Command::Tui(args) => {
-            if tui::run_tui(client, server_url, has_token, cfg_path, cfg, args).await?
-                == tui::TuiExit::UpdateAndRestart
+            if let tui::TuiExit::Relaunch(exe) =
+                tui::run_tui(client, server_url, has_token, cfg_path, cfg, args).await?
             {
-                run_self_update_and_restart()?;
+                relaunch_installed(exe)?;
             }
         }
         Command::Join { invite } => {
@@ -658,10 +659,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| server_url.clone());
             tui_args.invite = Some(invite);
             let join_client = AltingClient::new(&resolved_url, None)?;
-            if tui::run_tui(join_client, resolved_url, false, cfg_path, cfg, tui_args).await?
-                == tui::TuiExit::UpdateAndRestart
+            if let tui::TuiExit::Relaunch(exe) =
+                tui::run_tui(join_client, resolved_url, false, cfg_path, cfg, tui_args).await?
             {
-                run_self_update_and_restart()?;
+                relaunch_installed(exe)?;
             }
         }
         Command::Update {
@@ -675,7 +676,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn strip_deleted_exe_suffix(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_deleted_exe_suffix(path: PathBuf) -> PathBuf {
     const SUFFIX: &str = " (deleted)";
     if let Some(text) = path.to_str() {
         if let Some(stripped) = text.strip_suffix(SUFFIX) {
@@ -694,11 +695,7 @@ fn strip_deleted_exe_suffix(path: PathBuf) -> PathBuf {
     path
 }
 
-fn run_self_update_and_restart() -> Result<(), Box<dyn std::error::Error>> {
-    // install(1) unlinks the running binary. Resolve the on-disk path first.
-    // After that, /proc/self/exe ends in " (deleted)" and exec returns ENOENT.
-    let exe = strip_deleted_exe_suffix(std::env::current_exe()?);
-    run_self_update(None, false)?;
+fn relaunch_installed(exe: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
     {
@@ -720,32 +717,10 @@ fn run_self_update(
     version: Option<&str>,
     from_source: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .or_else(|| dirs::home_dir().map(|h| h.join(".local/bin")))
-        .ok_or("could not determine install directory")?;
-
-    let mut script_args = vec![
-        "--dir".to_string(),
-        exe_dir.to_string_lossy().to_string(),
-    ];
-    if let Some(tag) = version {
-        script_args.push("--version".to_string());
-        script_args.push(tag.to_string());
-    }
-    if from_source {
-        script_args.push("--from-source".to_string());
-    }
-
-    let installer_url =
-        "https://raw.githubusercontent.com/jlugner/alting/main/scripts/install.sh";
-    let status = std::process::Command::new("bash")
-        .arg("-c")
-        .arg("curl -fsSL \"$1\" | bash -s -- \"${@:2}\"")
-        .arg("alting-update")
-        .arg(installer_url)
-        .args(&script_args)
+    let invocation = self_update::installer_invocation(version, from_source)
+        .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+    let status = std::process::Command::new(invocation.program)
+        .args(&invocation.args)
         .status()?;
     if !status.success() {
         return Err(format!("update failed with status {status}").into());

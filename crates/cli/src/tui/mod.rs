@@ -34,10 +34,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiExit {
     Quit,
-    UpdateAndRestart,
+    Relaunch(PathBuf),
 }
 
 #[derive(Debug, Args, Default)]
@@ -108,6 +108,8 @@ enum BackendMsg {
     InviteCode(String),
     Toast(String, bool),
     UpdateAvailable(Option<String>),
+    UpdateLine(String),
+    UpdateFinished { ok: bool, detail: String },
 }
 
 struct TerminalGuard {
@@ -220,7 +222,11 @@ pub async fn run_tui(
         }
 
         tokio::select! {
-            _ = tick.tick() => {}
+            _ = tick.tick() => {
+                if state.update.as_mut().is_some_and(|session| session.tick()) {
+                    state.should_quit = true;
+                }
+            }
             maybe_msg = rx.recv() => {
                 if let Some(msg) = maybe_msg {
                     handle_backend_msg(
@@ -261,11 +267,15 @@ pub async fn run_tui(
     if let Some(h) = ws_handle {
         h.abort();
     }
-    if state.request_update {
-        Ok(TuiExit::UpdateAndRestart)
-    } else {
-        Ok(TuiExit::Quit)
+    if let Some(session) = &state.update {
+        if matches!(
+            session.phase,
+            crate::self_update::UpdatePhase::Succeeded { ticks_left: 0, .. }
+        ) {
+            return Ok(TuiExit::Relaunch(session.relaunch_exe.clone()));
+        }
     }
+    Ok(TuiExit::Quit)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -470,8 +480,121 @@ fn handle_backend_msg(
         BackendMsg::UpdateAvailable(tag) => {
             state.available_update = tag;
         }
+        BackendMsg::UpdateLine(line) => {
+            if let Some(session) = state.update.as_mut() {
+                session.push_line(line);
+            }
+        }
+        BackendMsg::UpdateFinished { ok, detail } => {
+            if let Some(session) = state.update.as_mut() {
+                session.finish(ok, detail);
+            }
+        }
     }
     let _ = (cfg_path, cfg);
+}
+
+fn request_in_app_update(state: &mut AppState, tx: &mpsc::UnboundedSender<BackendMsg>) {
+    if state
+        .update
+        .as_ref()
+        .is_some_and(|session| !session.is_failed())
+    {
+        state.modal = Some(Modal::Update);
+        return;
+    }
+    // install(1) unlinks the running binary. Resolve the on-disk path first.
+    // After that, /proc/self/exe ends in " (deleted)" and exec returns ENOENT.
+    let exe = match std::env::current_exe() {
+        Ok(path) => crate::strip_deleted_exe_suffix(path),
+        Err(err) => {
+            state.update = Some(crate::self_update::UpdateSession::failed_immediate(
+                PathBuf::new(),
+                err.to_string(),
+            ));
+            state.modal = Some(Modal::Update);
+            return;
+        }
+    };
+    state.update = Some(crate::self_update::UpdateSession::start(exe));
+    state.modal = Some(Modal::Update);
+    spawn_installer(tx.clone());
+}
+
+fn spawn_installer(tx: mpsc::UnboundedSender<BackendMsg>) {
+    tokio::spawn(async move {
+        let invocation = match crate::self_update::installer_invocation(None, false) {
+            Ok(invocation) => invocation,
+            Err(err) => {
+                let _ = tx.send(BackendMsg::UpdateFinished {
+                    ok: false,
+                    detail: err,
+                });
+                return;
+            }
+        };
+        let mut command = tokio::process::Command::new(invocation.program);
+        command
+            .args(&invocation.args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = tx.send(BackendMsg::UpdateFinished {
+                    ok: false,
+                    detail: err.to_string(),
+                });
+                return;
+            }
+        };
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let out_tx = tx.clone();
+        let err_tx = tx.clone();
+        let stdout_task = tokio::spawn(async move {
+            if let Some(stdout) = stdout {
+                forward_installer_lines(stdout, out_tx).await;
+            }
+        });
+        let stderr_task = tokio::spawn(async move {
+            if let Some(stderr) = stderr {
+                forward_installer_lines(stderr, err_tx).await;
+            }
+        });
+        let status = child.wait().await;
+        let _ = stdout_task.await;
+        let _ = stderr_task.await;
+        let finished = match status {
+            Ok(status) if status.success() => BackendMsg::UpdateFinished {
+                ok: true,
+                detail: String::new(),
+            },
+            Ok(status) => BackendMsg::UpdateFinished {
+                ok: false,
+                detail: format!("update failed with status {status}"),
+            },
+            Err(err) => BackendMsg::UpdateFinished {
+                ok: false,
+                detail: err.to_string(),
+            },
+        };
+        let _ = tx.send(finished);
+    });
+}
+
+async fn forward_installer_lines(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    tx: mpsc::UnboundedSender<BackendMsg>,
+) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if tx.send(BackendMsg::UpdateLine(line)).is_err() {
+            break;
+        }
+    }
 }
 
 fn spawn_update_checker(tx: mpsc::UnboundedSender<BackendMsg>) {
@@ -681,10 +804,7 @@ fn handle_sidebar_key(
     let entries = state.sidebar_entries();
     match key.code {
         KeyCode::Char('q') => state.should_quit = true,
-        KeyCode::Char('U') => {
-            state.request_update = true;
-            state.should_quit = true;
-        }
+        KeyCode::Char('U') => request_in_app_update(state, tx),
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
         KeyCode::Char('/') => {
             state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default()))
@@ -733,10 +853,7 @@ fn handle_timeline_key(
 ) {
     match key.code {
         KeyCode::Char('q') => state.should_quit = true,
-        KeyCode::Char('U') => {
-            state.request_update = true;
-            state.should_quit = true;
-        }
+        KeyCode::Char('U') => request_in_app_update(state, tx),
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
         KeyCode::Char('/') => {
             state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default()))
@@ -838,10 +955,7 @@ fn handle_inspector_key(
 ) {
     match key.code {
         KeyCode::Char('q') => state.should_quit = true,
-        KeyCode::Char('U') => {
-            state.request_update = true;
-            state.should_quit = true;
-        }
+        KeyCode::Char('U') => request_in_app_update(state, tx),
         KeyCode::Char('?') => state.modal = Some(Modal::Help),
         KeyCode::Char('h') | KeyCode::Left => {
             state.pending_delete_id = None;
@@ -1082,6 +1196,22 @@ fn handle_modal_key(
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
             ) {
                 state.modal = Some(Modal::Help);
+            }
+        }
+        Modal::Update => {
+            let failed = state
+                .update
+                .as_ref()
+                .is_some_and(|session| session.is_failed());
+            if failed
+                && matches!(
+                    key.code,
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter
+                )
+            {
+                state.update = None;
+            } else {
+                state.modal = Some(Modal::Update);
             }
         }
         Modal::Login(mut form) => {
@@ -2901,5 +3031,69 @@ mod tests {
         assert!(create.contains("Create owner"));
         assert!(create.contains("••••••"));
         assert!(create.contains("Enter create owner"));
+    }
+
+    #[test]
+    fn empty_channel_and_sign_in_show_the_logo_until_the_terminal_is_small() {
+        let mut state = sample_state();
+        state.messages.clear();
+        let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let empty = buffer_text(&term);
+        assert!(empty.contains("█▌"));
+        assert!(empty.contains("No messages yet"));
+
+        let mut short = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        short.draw(|f| ui::draw(f, &mut state)).unwrap();
+        assert!(!buffer_text(&short).contains("█▌"));
+
+        state.modal = Some(Modal::Login(LoginModal::new(
+            "http://127.0.0.1:8080".into(),
+            None,
+        )));
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let sign_in = buffer_text(&term);
+        assert!(sign_in.contains("Sign in to Alting"));
+        assert!(sign_in.contains("█▌"));
+    }
+
+    #[test]
+    fn update_modal_shows_the_installer_step_then_the_failure() {
+        let mut state = sample_state();
+        let mut session =
+            crate::self_update::UpdateSession::start(std::path::PathBuf::from("/tmp/alting"));
+        session.push_line("==> Building alting CLI + TUI in release mode...".into());
+        state.update = Some(session);
+        state.modal = Some(Modal::Update);
+        let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let running = buffer_text(&term);
+        assert!(running.contains("Building alting CLI"));
+        assert!(running.contains('█'));
+        assert!(running.contains('░'));
+
+        state
+            .update
+            .as_mut()
+            .unwrap()
+            .push_line("error: cargo failed".into());
+        state
+            .update
+            .as_mut()
+            .unwrap()
+            .finish(false, "update failed with status exit status: 1".into());
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        let failed = buffer_text(&term);
+        assert!(failed.contains("update failed with status exit status: 1"));
+        assert!(failed.contains("error: cargo failed"));
+        assert!(failed.contains("Esc close"));
+
+        let mut session =
+            crate::self_update::UpdateSession::start(std::path::PathBuf::from("/tmp/alting"));
+        session.push_line("==> Done! Installed: alting 0.1.11".into());
+        session.finish(true, String::new());
+        state.update = Some(session);
+        term.draw(|f| ui::draw(f, &mut state)).unwrap();
+        assert!(buffer_text(&term).contains("updated to v0.1.11, reloading..."));
     }
 }
