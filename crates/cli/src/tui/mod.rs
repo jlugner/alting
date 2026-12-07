@@ -211,7 +211,8 @@ pub async fn run_tui(
 
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
-    spawn_update_checker(tx.clone());
+    let (update_check_tx, update_check_rx) = mpsc::unbounded_channel();
+    spawn_update_checker(tx.clone(), update_check_rx);
 
     loop {
         state.expire_ephemeral();
@@ -239,6 +240,7 @@ pub async fn run_tui(
                         &initial_channel,
                         &cfg_path,
                         &mut cfg,
+                        &update_check_tx,
                     );
                 }
             }
@@ -289,6 +291,7 @@ fn handle_backend_msg(
     initial_channel: &Option<String>,
     cfg_path: &PathBuf,
     cfg: &mut CliConfig,
+    update_check_tx: &mpsc::UnboundedSender<()>,
 ) {
     match msg {
         BackendMsg::AuthRequired(reason) => {
@@ -416,7 +419,11 @@ fn handle_backend_msg(
             state.set_toast("Prompt resolved", false);
         }
         BackendMsg::WsConnection(conn) => {
+            let previous = state.connection;
             state.connection = conn;
+            if previous == ConnectionState::Reconnecting && conn == ConnectionState::Connected {
+                let _ = update_check_tx.send(());
+            }
         }
         BackendMsg::WsEvent(ev) => {
             state.apply_event(ev);
@@ -597,15 +604,32 @@ async fn forward_installer_lines(
     }
 }
 
-fn spawn_update_checker(tx: mpsc::UnboundedSender<BackendMsg>) {
+fn spawn_update_checker(
+    tx: mpsc::UnboundedSender<BackendMsg>,
+    mut reconnects: mpsc::UnboundedReceiver<()>,
+) {
     if crate::update_check::checks_disabled(std::env::var("ALTING_NO_UPDATE_CHECK").ok().as_deref())
     {
         return;
     }
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(crate::update_check::CHECK_INTERVAL);
+        let mut last_check = None;
         loop {
-            interval.tick().await;
+            let reason = tokio::select! {
+                _ = interval.tick() => crate::update_check::CheckReason::Scheduled,
+                reconnect = reconnects.recv() => {
+                    if reconnect.is_none() {
+                        break;
+                    }
+                    crate::update_check::CheckReason::Reconnect
+                }
+            };
+            let now = std::time::Instant::now();
+            if !crate::update_check::should_check(reason, last_check, now) {
+                continue;
+            }
+            last_check = Some(now);
             match crate::update_check::check_release(env!("CARGO_PKG_VERSION")).await {
                 crate::update_check::ReleaseCheck::Newer(tag) => {
                     if tx.send(BackendMsg::UpdateAvailable(Some(tag))).is_err() {
