@@ -22,6 +22,30 @@ async fn spawn_test_server() -> (String, TempDir) {
 }
 
 #[tokio::test]
+async fn health_bootstrapped_flips_when_owner_is_claimed() {
+    let (base_url, _dir) = spawn_test_server().await;
+    let anon = AltingClient::new(&base_url, None).unwrap();
+
+    let before = anon.health().await.unwrap();
+    assert_eq!(before["status"], "ok");
+    assert_eq!(before["bootstrapped"], false);
+    assert!(before.get("human_count").is_none());
+
+    anon.bootstrap_owner(&BootstrapOwnerRequest {
+        username: "jesper".to_string(),
+        password: "correct-horse-battery".to_string(),
+        display_name: None,
+        email: None,
+    })
+    .await
+    .unwrap();
+
+    let after = anon.health().await.unwrap();
+    assert_eq!(after["bootstrapped"], true);
+    assert!(after.get("human_count").is_none());
+}
+
+#[tokio::test]
 async fn vertical_slice_end_to_end() {
     let (base_url, _dir) = spawn_test_server().await;
     let anon = AltingClient::new(&base_url, None).unwrap();
