@@ -147,13 +147,14 @@ struct ServerOnboardingSheet: View {
         let cleanUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanDisplay = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanInvite = inviteCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let submittedMode = mode
 
         isSubmitting = true
         errorMessage = nil
 
         Task {
             do {
-                switch mode {
+                switch submittedMode {
                 case .signIn:
                     try await appModel.loginToServer(
                         url: cleanUrl,
@@ -178,9 +179,23 @@ struct ServerOnboardingSheet: View {
                 }
                 dismiss()
             } catch {
-                errorMessage = AltingFormatters.errorMessage(error)
+                if submittedMode == .signIn, await serverHasNoOwner(cleanUrl) {
+                    errorMessage = "This server has no owner yet. Create one."
+                } else {
+                    errorMessage = AltingFormatters.errorMessage(error)
+                }
             }
             isSubmitting = false
         }
+    }
+
+    private func serverHasNoOwner(_ serverUrl: String) async -> Bool {
+        guard let base = URL(string: serverUrl) else { return false }
+        let request = URLRequest(url: base.appendingPathComponent("health"), timeoutInterval: 5)
+        guard let response = try? await URLSession.shared.data(for: request),
+              let body = try? JSONSerialization.jsonObject(with: response.0) as? [String: Any],
+              let bootstrapped = body["bootstrapped"] as? Bool
+        else { return false }
+        return !bootstrapped
     }
 }
