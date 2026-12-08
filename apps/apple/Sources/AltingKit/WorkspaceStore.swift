@@ -181,6 +181,7 @@ public final class WorkspaceStore: Identifiable {
             self.agents = fetchedAgents
             self.principals = fetchedPrincipals
             self.principalsById = Dictionary(uniqueKeysWithValues: fetchedPrincipals.map { ($0.id, $0) })
+            installUnreadSnapshot(from: fetchedChannels)
             for principal in fetchedPrincipals {
                 knownHandles[principal.id] = principal.handle
                 prefetchAvatarIfNeeded(urlOrId: principal.avatarUrl)
@@ -200,6 +201,7 @@ public final class WorkspaceStore: Identifiable {
 
             if let channelId = selectedChannelId {
                 unreadCounts[channelId] = nil
+                await markChannelRead(channelId)
                 await loadChannelContent(channelId)
             } else {
                 messages = []
@@ -224,6 +226,7 @@ public final class WorkspaceStore: Identifiable {
         if activeThreadRoot?.channelId != channelId {
             closeThread()
         }
+        await markChannelRead(channelId)
         await loadChannelContent(channelId)
     }
 
@@ -812,6 +815,29 @@ public final class WorkspaceStore: Identifiable {
             channels[index] = channel
         } else {
             channels.append(channel)
+        }
+        if channel.id != selectedChannelId {
+            if channel.unreadCount > 0 {
+                unreadCounts[channel.id] = Int(channel.unreadCount)
+            } else {
+                unreadCounts[channel.id] = nil
+            }
+        }
+    }
+
+    private func installUnreadSnapshot(from channels: [FfiChannel]) {
+        unreadCounts = [:]
+        for channel in channels where channel.unreadCount > 0 {
+            unreadCounts[channel.id] = Int(channel.unreadCount)
+        }
+    }
+
+    private func markChannelRead(_ channelId: String) async {
+        guard let session else { return }
+        do {
+            _ = try await session.markChannelRead(channelRef: channelId)
+        } catch {
+            errorBanner = formatAltingError(error)
         }
     }
 

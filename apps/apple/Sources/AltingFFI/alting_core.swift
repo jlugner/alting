@@ -1163,6 +1163,8 @@ public protocol FfiWorkspaceSessionProtocol : AnyObject {
     
     func listPrincipals() async throws  -> [FfiPrincipal]
     
+    func markChannelRead(channelRef: String) async throws  -> Int64
+    
     func me() async throws  -> FfiPrincipal
     
     func openDm(targetPrincipal: String) async throws  -> FfiChannel
@@ -1485,6 +1487,23 @@ open func listPrincipals()async throws  -> [FfiPrincipal] {
             completeFunc: ffi_alting_core_rust_future_complete_rust_buffer,
             freeFunc: ffi_alting_core_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeFfiPrincipal.lift,
+            errorHandler: FfiConverterTypeFfiError.lift
+        )
+}
+    
+open func markChannelRead(channelRef: String)async throws  -> Int64 {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_alting_core_fn_method_ffiworkspacesession_mark_channel_read(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(channelRef)
+                )
+            },
+            pollFunc: ffi_alting_core_rust_future_poll_i64,
+            completeFunc: ffi_alting_core_rust_future_complete_i64,
+            freeFunc: ffi_alting_core_rust_future_free_i64,
+            liftFunc: FfiConverterInt64.lift,
             errorHandler: FfiConverterTypeFfiError.lift
         )
 }
@@ -2111,10 +2130,12 @@ public struct FfiChannel {
     public var isMember: Bool
     public var createdBy: String
     public var createdAt: Int64
+    public var lastReadSeq: Int64
+    public var unreadCount: UInt64
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, kind: FfiChannelKind, name: String?, topic: String, description: String, isArchived: Bool, isMember: Bool, createdBy: String, createdAt: Int64) {
+    public init(id: String, kind: FfiChannelKind, name: String?, topic: String, description: String, isArchived: Bool, isMember: Bool, createdBy: String, createdAt: Int64, lastReadSeq: Int64, unreadCount: UInt64) {
         self.id = id
         self.kind = kind
         self.name = name
@@ -2124,6 +2145,8 @@ public struct FfiChannel {
         self.isMember = isMember
         self.createdBy = createdBy
         self.createdAt = createdAt
+        self.lastReadSeq = lastReadSeq
+        self.unreadCount = unreadCount
     }
 }
 
@@ -2158,6 +2181,12 @@ extension FfiChannel: Equatable, Hashable {
         if lhs.createdAt != rhs.createdAt {
             return false
         }
+        if lhs.lastReadSeq != rhs.lastReadSeq {
+            return false
+        }
+        if lhs.unreadCount != rhs.unreadCount {
+            return false
+        }
         return true
     }
 
@@ -2171,6 +2200,8 @@ extension FfiChannel: Equatable, Hashable {
         hasher.combine(isMember)
         hasher.combine(createdBy)
         hasher.combine(createdAt)
+        hasher.combine(lastReadSeq)
+        hasher.combine(unreadCount)
     }
 }
 
@@ -2190,7 +2221,9 @@ public struct FfiConverterTypeFfiChannel: FfiConverterRustBuffer {
                 isArchived: FfiConverterBool.read(from: &buf), 
                 isMember: FfiConverterBool.read(from: &buf), 
                 createdBy: FfiConverterString.read(from: &buf), 
-                createdAt: FfiConverterInt64.read(from: &buf)
+                createdAt: FfiConverterInt64.read(from: &buf), 
+                lastReadSeq: FfiConverterInt64.read(from: &buf), 
+                unreadCount: FfiConverterUInt64.read(from: &buf)
         )
     }
 
@@ -2204,6 +2237,8 @@ public struct FfiConverterTypeFfiChannel: FfiConverterRustBuffer {
         FfiConverterBool.write(value.isMember, into: &buf)
         FfiConverterString.write(value.createdBy, into: &buf)
         FfiConverterInt64.write(value.createdAt, into: &buf)
+        FfiConverterInt64.write(value.lastReadSeq, into: &buf)
+        FfiConverterUInt64.write(value.unreadCount, into: &buf)
     }
 }
 
@@ -4643,6 +4678,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_alting_core_checksum_method_ffiworkspacesession_list_principals() != 48458) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_alting_core_checksum_method_ffiworkspacesession_mark_channel_read() != 41018) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_alting_core_checksum_method_ffiworkspacesession_me() != 18161) {
