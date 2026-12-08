@@ -1,0 +1,23 @@
+name: Gardening — agent docs
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  no-cargo-offline:
+    name: ban cargo --offline in agent docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      - name: Check agent docs do not recommend cargo --offline
+        run: ./scripts/check-no-cargo-offline.sh

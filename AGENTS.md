@@ -13,24 +13,24 @@
 
 ```bash
 # 1. Check & test all Rust crates
-cargo check --workspace --all-targets --offline
-cargo test --workspace --offline
+cargo check --workspace --all-targets --locked
+cargo test --workspace --locked
 
 # 2. Build server + CLI binaries
-cargo build -p alting-server -p alting --offline
+cargo build -p alting-server -p alting --locked
 
 # 3. Regenerate UniFFI XCFramework + Swift bindings
-cargo run -p xtask --offline -- build-xcframework
+cargo run -p xtask --locked -- build-xcframework
 
 # 4. Build & ad-hoc sign native target/Alting.app (add --ios to keep the iOS XCFramework slices)
-cargo run -p xtask --offline -- build-mac-app
+cargo run -p xtask --locked -- build-mac-app
 
 # 5. Build the iOS Simulator app target/AltingIOS.app (needs: rustup target add aarch64-apple-ios aarch64-apple-ios-sim)
-cargo run -p xtask --offline -- build-ios-app
+cargo run -p xtask --locked -- build-ios-app
 
 # 6. Signed build for a physical iPhone/iPad → target/AltingIOS-device.app (needs a provisioning profile for
 #    dev.alting.ios: build any Xcode app with that bundle ID + automatic signing once; override with ALTING_IOS_PROFILE)
-cargo run -p xtask --offline -- build-ios-app --device --release
+cargo run -p xtask --locked -- build-ios-app --device --release
 xcrun devicectl device install app --device <udid> target/AltingIOS-device.app
 ```
 
@@ -76,3 +76,9 @@ target/debug/alting ui --port 18089 screenshot --out /tmp/alting-ios.png --appea
 - [verify-alting](.agents/skills/verify-alting/SKILL.md) — Full isolated verification runbook & feature map
 - [create-verification-skill](.agents/skills/create-verification-skill/SKILL.md) — Generate verification skills for new apps/surfaces
 - [maintain-verification-skill](.agents/skills/maintain-verification-skill/SKILL.md) — Audit verification assets against code drift
+
+## Enforced rules
+
+| Rule | Enforcement |
+|------|-------------|
+| Prefer `cargo … --locked` over `--offline` in agent-facing docs | `scripts/check-no-cargo-offline.sh` (CI) |
