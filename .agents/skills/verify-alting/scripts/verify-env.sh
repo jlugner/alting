@@ -46,8 +46,8 @@ require_binaries() {
   done
   if [[ "$missing" -ne 0 ]]; then
     echo "Build first:" >&2
-    echo "  cargo build -p alting-server -p alting --offline" >&2
-    echo "  cargo run -p xtask --offline -- build-mac-app" >&2
+    echo "  cargo build -p alting-server -p alting --locked" >&2
+    echo "  cargo run -p xtask --locked -- build-mac-app" >&2
     exit 1
   fi
 }

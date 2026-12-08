@@ -19,13 +19,13 @@ Build the binaries if code changed:
 
 ```bash
 # 1. Build server + CLI
-cargo build -p alting-server -p alting --offline
+cargo build -p alting-server -p alting --locked
 
 # 2. If Rust/UniFFI exports changed, rebuild XCFramework + Swift bindings
-cargo run -p xtask --offline -- build-xcframework
+cargo run -p xtask --locked -- build-xcframework
 
 # 3. Build & ad-hoc sign target/Alting.app
-cargo run -p xtask --offline -- build-mac-app
+cargo run -p xtask --locked -- build-mac-app
 ```
 
 Start a fresh isolated stack and seed baseline data:
@@ -105,7 +105,7 @@ See [features/README.md](features/README.md) for the maintained feature map and 
 
 ### iOS (AltingIOS in the Simulator)
 
-The iOS app exposes the same automation API on its own port (`18089` for iPhone, `18090` for iPad), so every `act`/`state`/`screenshot`/`perf` command above works with `--port 18089`. Build with `cargo run -p xtask --offline -- build-ios-app`, then launch with `target/debug/alting ui --port 18089 launch --ios [--simulator "<name or UDID>"] --data-dir /tmp/alting-verify-env/ios-data` and sign in with `act login`. iOS-only commands: `elements [--interactive]`, `act tap <label> | --identifier <id>`, `act back`, `act dynamic-type <size>`. See [features/ios-client.md](features/ios-client.md).
+The iOS app exposes the same automation API on its own port (`18089` for iPhone, `18090` for iPad), so every `act`/`state`/`screenshot`/`perf` command above works with `--port 18089`. Build with `cargo run -p xtask --locked -- build-ios-app`, then launch with `target/debug/alting ui --port 18089 launch --ios [--simulator "<name or UDID>"] --data-dir /tmp/alting-verify-env/ios-data` and sign in with `act login`. iOS-only commands: `elements [--interactive]`, `act tap <label> | --identifier <id>`, `act back`, `act dynamic-type <size>`. See [features/ios-client.md](features/ios-client.md).
 
 ## Evidence
 

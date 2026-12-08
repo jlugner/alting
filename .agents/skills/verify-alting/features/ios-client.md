@@ -23,7 +23,7 @@
 
 Preconditions: `alting-server` on `:18080` seeded via `verify-env.sh start --fresh && verify-env.sh seed`; Xcode with an iOS Simulator runtime; `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`.
 
-- **Build.** `cargo run -p xtask --offline -- build-ios-app` → `target/AltingIOS.app` (also regenerates the XCFramework with iOS slices).
+- **Build.** `cargo run -p xtask --locked -- build-ios-app` → `target/AltingIOS.app` (also regenerates the XCFramework with iOS slices).
 - **Launch (iPhone).** `target/debug/alting ui --port 18089 launch --ios --data-dir /tmp/alting-verify-env/ios-data` → boots the newest iPhone Simulator headless, installs, launches, waits for `/ui/health`. App stdout/stderr go to `/tmp/alting-ui-18089.log`.
 - **Launch (iPad).** `target/debug/alting ui --port 18090 launch --ios --simulator "iPad Pro 13-inch (M5)" --data-dir /tmp/alting-verify-env/ipad-data` → `state.horizontal_size_class == "regular"`.
 - **Sign in.** `target/debug/alting ui --port 18089 act login --url http://127.0.0.1:18080 --username dev --password password123` → `workspaces_count: 1`, `welcome_screen: false`.
