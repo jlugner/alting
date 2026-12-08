@@ -913,8 +913,6 @@ struct MessageRowView: View {
                 ? AltingTheme.accent.opacity(0.06)
                 : (effectiveHover ? Color.primary.opacity(0.022) : Color.clear)
         )
-        // A clear background is not hit-testable, so without this the row's
-        // .onHover only fires over the avatar/name/text, not the empty space.
         .contentShape(Rectangle())
         .overlay(alignment: .leading) {
             if isSelected {
