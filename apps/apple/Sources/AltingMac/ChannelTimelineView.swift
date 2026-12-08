@@ -18,6 +18,9 @@ struct ChannelTimelineView: View {
     @State private var selectedMentionIndex = 0
     @State private var dismissedMentionToken: String?
 
+    private let timelineHeaderLeadingPadding: CGFloat = 18
+    private let timelineHeaderLeadingPaddingClearOfTrafficLights: CGFloat = 78
+
     private var activeMention: ActiveMentionQuery? {
         MentionAutocomplete.detectActiveMention(in: workspace.activeComposerDraft)
     }
@@ -266,8 +269,7 @@ struct ChannelTimelineView: View {
                     togglePinsInspector()
                 }
             }
-            // Leave room for the traffic lights when the inline sidebar is hidden.
-            .padding(.leading, uiState.isInlineSidebarVisible ? 18 : 78)
+            .padding(.leading, uiState.isInlineSidebarVisible ? timelineHeaderLeadingPadding : timelineHeaderLeadingPaddingClearOfTrafficLights)
             .padding(.trailing, 12)
             .animation(AltingMotion.panel, value: uiState.isInlineSidebarVisible)
         }

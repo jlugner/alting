@@ -100,7 +100,6 @@ struct ConversationComposer: View {
             )
             .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
             .onTapGesture {
-                // The whole capsule focuses the field, not just its single text line.
                 if !isDisabled { isFocused = true }
             }
         }

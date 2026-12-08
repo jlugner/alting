@@ -55,8 +55,6 @@ final class AutomationServer {
         listener = nil
     }
 
-    // MARK: - Connection & HTTP/1.1 Parsing
-
     private nonisolated func handleNewConnection(_ connection: NWConnection) {
         connection.start(queue: networkQueue)
         readNextChunk(connection: connection, buffer: Data())
@@ -217,8 +215,6 @@ final class AutomationServer {
             ?? Data("{\"ok\":false,\"error\":\"Internal error\"}".utf8)
     }
 
-    // MARK: - Routing
-
     private func dispatch(_ request: HttpRequest) async -> Data {
         switch (request.method, request.path) {
         case ("GET", "/ui/health"):
@@ -240,8 +236,6 @@ final class AutomationServer {
             )
         }
     }
-
-    // MARK: - Endpoints
 
     private func handleHealth() -> Data {
         let workspace = appModel.activeWorkspace
@@ -962,8 +956,6 @@ final class AutomationServer {
         ]
         return jsonResponse(statusCode: 200, statusText: "OK", object: payload)
     }
-
-    // MARK: - Helpers
 
     private enum AutomationError: LocalizedError {
         case invalidInput(String)

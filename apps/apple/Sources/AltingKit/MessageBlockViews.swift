@@ -126,8 +126,6 @@ public struct MessageBlocksListView: View {
     }
 }
 
-// MARK: - Tool Trace
-
 private struct ToolTraceBlockView: View {
     let title: String
     let status: FfiTraceStatus
@@ -214,8 +212,6 @@ private struct TraceStatusIcon: View {
         }
     }
 }
-
-// MARK: - Code Artifact
 
 private struct CodeArtifactBlockView: View {
     let title: String?
@@ -355,8 +351,6 @@ private struct CodeArtifactBlockView: View {
     }
 }
 
-// MARK: - Task Checklist
-
 private struct TaskChecklistBlockView: View {
     let title: String?
     let steps: [FfiChecklistItem]
@@ -420,8 +414,6 @@ private struct TaskChecklistBlockView: View {
         }
     }
 }
-
-// MARK: - Interactive Prompt
 
 private struct InteractivePromptBlockView: View {
     let promptId: String
@@ -669,8 +661,6 @@ private struct InteractivePromptBlockView: View {
         }
     }
 }
-
-// MARK: - Attachment Ref
 
 private struct AttachmentRefBlockView: View {
     let attachmentId: String

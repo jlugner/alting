@@ -167,8 +167,6 @@ final class IOSUiState {
         }
     }
 
-    // MARK: - iPhone navigation path
-
     /// UINavigationController drops a push that starts while another transition is animating,
     /// and SwiftUI then rewrites the path to match. Path changes are therefore serialized:
     /// one requested mid-transition is applied once UIKit reports the transition finished.
