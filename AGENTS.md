@@ -4,41 +4,45 @@
 
 No code comments. `cargo run -p xtask -- check-comments` enforces it.
 
-## Environment Paths (macOS)
+Git worktrees are supported. Use `bin/worktree` to create, list, and remove a checkout per branch.
 
-- **Rust toolchain**: `$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin/{cargo,rustc,rustdoc}` (or `cargo` on your `PATH`)
-  - Pass `RUSTC="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc"` (and `RUSTDOC=...`) if `cargo` is not on your default `PATH`.
-- **Xcode / SwiftPM**: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`
-  - Inside restricted sandboxes, pass `TMPDIR=/tmp CLANG_MODULE_CACHE_PATH=/tmp/clang-cache SWIFT_MODULECACHE_PATH=/tmp/swift-module-cache` and `--disable-sandbox` to `swift build`.
+## Rust on Linux and macOS
 
-## Build & Test Commands
+Install stable Rust with rustup so `cargo` is on `PATH`. GitHub Actions installs it with `dtolnay/rust-toolchain@stable` (`.github/workflows/ci.yml`, `.github/workflows/release.yml`).
+
+If `cargo` is not on `PATH`, it is under `$HOME/.rustup/toolchains/stable-<host-triple>/bin`. On macOS Apple Silicon the directory name is `stable-aarch64-apple-darwin`. Pass `RUSTC` and `RUSTDOC` from that directory when a tool expects those variables.
 
 ```bash
-# 1. Check & test all Rust crates
 cargo check --workspace --all-targets --locked
 cargo test --workspace --locked
-
-# 2. Build server + CLI binaries
 cargo build -p alting-server -p alting --locked
+cargo run -p alting-server -- --bind 127.0.0.1:8080 --db alting.db
+cargo run -p alting
+```
 
-# 3. Regenerate UniFFI XCFramework + Swift bindings
+`cargo test --workspace --locked` is the CI test (`.github/workflows/ci.yml`). `cargo build --release --locked -p alting -p alting-server` is the release build on Linux and macOS (`.github/workflows/release.yml`). Linux release targets are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`.
+
+`alting-server` listens on `ALTING_BIND` (default `127.0.0.1:8080`) and opens `ALTING_DB` (default `alting.db` in the current directory). Uploads and release files default to directories next to that database. Override them with `ALTING_UPLOADS_DIR` and `ALTING_RELEASES_DIR`.
+
+`cargo run -p alting` starts the terminal UI. The CLI reads `ALTING_URL` (default `http://127.0.0.1:8080`), `ALTING_TOKEN`, and `ALTING_CONFIG`. The config file defaults to `alting/config.toml` under the platform config directory. On Linux that directory is `~/.config`. On macOS it is `~/Library/Application Support`.
+
+## Apple apps
+
+These commands need macOS, Xcode, and Swift. Set `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`. In a restricted sandbox, pass `TMPDIR=/tmp CLANG_MODULE_CACHE_PATH=/tmp/clang-cache SWIFT_MODULECACHE_PATH=/tmp/swift-module-cache` and `--disable-sandbox` to `swift build`.
+
+```bash
 cargo run -p xtask --locked -- build-xcframework
-
-# 4. Build & ad-hoc sign native target/Alting.app (add --ios to keep the iOS XCFramework slices)
 cargo run -p xtask --locked -- build-mac-app
-
-# 5. Build the iOS Simulator app target/AltingIOS.app (needs: rustup target add aarch64-apple-ios aarch64-apple-ios-sim)
 cargo run -p xtask --locked -- build-ios-app
-
-# 6. Signed build for a physical iPhone/iPad → target/AltingIOS-device.app (needs a provisioning profile for
-#    dev.alting.ios: build any Xcode app with that bundle ID + automatic signing once; override with ALTING_IOS_PROFILE)
 cargo run -p xtask --locked -- build-ios-app --device --release
 xcrun devicectl device install app --device <udid> target/AltingIOS-device.app
 ```
 
-## Live UI Inspection, Driving & Benchmarking (`alting ui` + `alting bench`)
+`build-ios-app` needs `rustup target add aarch64-apple-ios aarch64-apple-ios-sim` and writes `target/AltingIOS.app`. `build-ios-app --device --release` writes `target/AltingIOS-device.app`. The device build needs a provisioning profile for `dev.alting.ios`. Build any Xcode app with that bundle ID and automatic signing once, or set `ALTING_IOS_PROFILE`. `build-mac-app` writes `target/Alting.app`. Pass `--ios` to `build-mac-app` to keep the iOS XCFramework slices.
 
-Never use external Screen Recording or GUI clicking tools on the user's desktop. `AltingMac` includes an isolated automation & perf server:
+## Live UI inspection, driving, and benchmarking (`alting ui` + `alting bench`)
+
+Never use external Screen Recording or GUI clicking tools on the user's desktop. `AltingMac` includes an isolated automation and perf server. The automation port is `ALTING_AUTOMATION_PORT`, and the default is `18088`. Pass `--data-dir` so the app does not write `~/Library/Application Support/Alting`.
 
 ```bash
 # Launch isolated background instance (never steals focus or touches ~/Library/Application Support/Alting)

@@ -35,3 +35,8 @@ servers.json
 .vscode/
 *.swp
 *~
+
+# Per-branch worktrees created by bin/worktree
+/.worktrees/
+.worktree-env
+/.cargo/config.toml
