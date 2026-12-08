@@ -69,6 +69,12 @@ pub fn run(root: &Path) -> ExitCode {
     }
 }
 
+const GENERATED_REL_PATHS: &[&str] = &["apps/apple/Sources/AltingFFI/alting_core.swift"];
+
+fn is_generated(rel: &str) -> bool {
+    GENERATED_REL_PATHS.contains(&rel)
+}
+
 fn tooling_allows(path: &Path, line: u32, col: u32, text_at_slash: &str) -> bool {
     line == 1
         && col == 1
@@ -401,6 +407,9 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> R
             continue;
         }
         let rel = rel_path(root, &path)?;
+        if is_generated(&rel) {
+            continue;
+        }
         if rust || rel.starts_with("apps/apple/") {
             out.push((rel, path));
         }
@@ -691,6 +700,16 @@ mod tests {
         );
         write_file(root, "apps/apple/Foo.swift", b"// banned\n");
         write_file(root, "apps/apple/Sources/Bar.swift", b"// banned\n");
+        write_file(
+            root,
+            "apps/apple/Sources/AltingFFI/alting_core.swift",
+            b"// banned\n",
+        );
+        write_file(
+            root,
+            "apps/apple/Sources/AltingFFI/hand.swift",
+            b"// banned\n",
+        );
         write_file(root, "nested/lib.rs", b"// banned\n");
         write_file(root, "scripts/keep.rs", b"// banned\n");
         write_file(root, "scripts/skip.swift", b"// banned\n");
@@ -707,6 +726,7 @@ mod tests {
             vec![
                 "a.rs:2:1: comment not allowed".to_string(),
                 "apps/apple/Foo.swift:1:1: comment not allowed".to_string(),
+                "apps/apple/Sources/AltingFFI/hand.swift:1:1: comment not allowed".to_string(),
                 "apps/apple/Sources/Bar.swift:1:1: comment not allowed".to_string(),
                 "nested/lib.rs:1:1: comment not allowed".to_string(),
                 "scripts/keep.rs:1:1: comment not allowed".to_string(),
