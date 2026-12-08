@@ -127,7 +127,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
     let http = reqwest::Client::new();
     let anon = AltingClient::new(&base_url, None).unwrap();
 
-    // Bootstrap owner @jesper and register colleague @alice
     let boot = anon
         .bootstrap_owner(&BootstrapOwnerRequest {
             username: "jesper".to_string(),
@@ -158,7 +157,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
         .unwrap();
     let alice = anon.with_token(alice_reg.token);
 
-    // Create @open-bot (everyone + signed webhook) and @owner-bot (owner_only)
     let capture = WebhookCapture::default();
     let sink_app = Router::new()
         .route("/hook", post(webhook_sink))
@@ -212,7 +210,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
     let open_bot = anon.with_token(open_bot_token.clone());
     let owner_bot = anon.with_token(owner_bot_res.token.clone());
 
-    // 1. Remote Streamable HTTP /mcp: initialize, tools/list, whoami, send_message, pin_message, resources/read
     let (sid, init_json) = mcp_call(
         &http,
         &base_url,
@@ -350,7 +347,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
         .unwrap();
     assert!(pins_text.contains("Runbook: always verify staging first."));
 
-    // 2. Owner-locked ask_human(wait: true): non-owner rejected with 403, owner resolves and unblocks MCP call
     let http_clone = http.clone();
     let base_clone = base_url.clone();
     let bot_tok_clone = open_bot_token.clone();
@@ -380,7 +376,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
         .await
     });
 
-    // Wait briefly for prompt message to be created in #general
     let mut prompt_id_opt: Option<PromptId> = None;
     for _ in 0..30 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -401,7 +396,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
     }
     let prompt_id = prompt_id_opt.expect("interactive prompt created in #general");
 
-    // Non-owner @alice must get 403 Forbidden
     let alice_try = alice
         .resolve_prompt(
             &prompt_id,
@@ -416,7 +410,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
         Err(ClientError::Api { status: 403, .. })
     ));
 
-    // Owner @jesper resolves -> unblocks ask_human MCP tool call
     owner
         .resolve_prompt(
             &prompt_id,
@@ -435,7 +428,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
     assert_eq!(ask_result["resolution"]["selected_options"][0], "approve");
     assert_eq!(ask_result["resolution"]["comment"], "Ship it!");
 
-    // 3. invoke_policy, CallerTrustTier, WS WakeTrigger, and HMAC-SHA256 webhook
     let mut open_ws = open_bot.connect_ws(0).await.unwrap();
     loop {
         if matches!(
@@ -446,7 +438,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
         }
     }
 
-    // @alice mentions BOTH @owner-bot (owner_only) and @open-bot (everyone)
     alice
         .send_message(
             "general",
@@ -460,7 +451,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
         .await
         .unwrap();
 
-    // @owner-bot must NOT receive a wake event from @alice
     let owner_bot_wait = owner_bot
         .wait_events(&WaitEventsQuery {
             after_seq: Some(0),
@@ -471,7 +461,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
         .unwrap();
     assert!(owner_bot_wait.events.is_empty());
 
-    // @open-bot receives WS WakeTrigger with CallerTrustTier::Member
     let wake_frame = loop {
         match open_ws.next_frame().await.unwrap().unwrap() {
             ServerFrame::WakeTrigger { trigger } => break trigger,
@@ -482,7 +471,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
     assert_eq!(wake_frame.caller_handle, "alice");
     assert_eq!(wake_frame.caller_trust_tier, CallerTrustTier::Member);
 
-    // Webhook sink also received HMAC-SHA256 signed POSTs (PromptResolved + Mention)
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     {
         let deliveries = capture.deliveries.lock().await;
@@ -508,7 +496,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
             .any(|(_, _, b)| b.contains("check prod health")));
     }
 
-    // Owner @jesper mentions @owner-bot -> DOES wake with CallerTrustTier::Owner
     owner
         .send_message(
             "general",
@@ -532,7 +519,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
     assert_eq!(owner_wake.events.len(), 1);
     assert_eq!(owner_wake.events[0].caller_trust_tier, CallerTrustTier::Owner);
 
-    // 4. Runaway loop guard: max_auto_turns = 3 prevents 4th consecutive bot-to-bot wake
     let loop_root = owner
         .send_message(
             "general",
@@ -546,7 +532,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
         .await
         .unwrap();
 
-    // Update @owner-bot to Everyone so bots can mention each other in this thread
     owner
         .update_agent(
             "owner-bot",
@@ -559,7 +544,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
         .unwrap();
 
     let mut last_seq_open = wake_frame.seq;
-    // Turn 1: owner-bot -> @open-bot (allowed, consecutive = 1)
     owner_bot
         .send_message(
             "general",
@@ -572,7 +556,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
         )
         .await
         .unwrap();
-    // Turn 2: open-bot -> @owner-bot (allowed, consecutive = 2)
     open_bot
         .send_message(
             "general",
@@ -585,7 +568,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
         )
         .await
         .unwrap();
-    // Turn 3: owner-bot -> @open-bot (allowed, consecutive = 3 <= max_auto_turns)
     owner_bot
         .send_message(
             "general",
@@ -599,7 +581,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
         .await
         .unwrap();
 
-    // Drain the 2 allowed wakeups for @open-bot
     let open_wakes = open_bot
         .wait_events(&WaitEventsQuery {
             after_seq: Some(last_seq_open),
@@ -611,8 +592,7 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
     assert_eq!(open_wakes.events.len(), 2);
     last_seq_open = open_wakes.events.last().unwrap().seq;
 
-    // Turn 4: open-bot -> @owner-bot (consecutive = 4 > 3 -> suppressed!)
-    let owner_seq_before_turn4 = owner_wake.events[0].seq + 100; // Wait using current wait check
+    let owner_seq_before_turn4 = owner_wake.events[0].seq + 100;
     let drain_owner = owner_bot
         .wait_events(&WaitEventsQuery {
             after_seq: Some(owner_wake.events[0].seq),
@@ -653,7 +633,6 @@ async fn mcp_ask_human_wakeups_webhooks_and_loop_guard() {
         "4th consecutive bot turn should be suppressed by loop guard"
     );
 
-    // And Turn 5 from owner-bot -> @open-bot is also suppressed
     owner_bot
         .send_message(
             "general",

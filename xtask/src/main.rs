@@ -141,7 +141,6 @@ fn json_escape(input: &str) -> String {
 fn build_xcframework(root: &Path, release: bool, include_ios: bool) -> Result<(), String> {
     let cargo = cargo_bin();
 
-    // 1. Build alting-core library (cdylib + staticlib) and uniffi-bindgen CLI.
     let mut build_cmd = Command::new(&cargo);
     build_cmd
         .current_dir(root)
@@ -167,7 +166,6 @@ fn build_xcframework(root: &Path, release: bool, include_ios: bool) -> Result<()
         return Err(format!("missing {}", bindgen_bin.display()));
     }
 
-    // 2. Generate Swift bindings, C header, and modulemap.
     let swift_out = root.join("target/uniffi-swift");
     if swift_out.exists() {
         fs::remove_dir_all(&swift_out)
@@ -188,7 +186,6 @@ fn build_xcframework(root: &Path, release: bool, include_ios: bool) -> Result<()
     ]);
     run_cmd(&mut bindgen_cmd, "uniffi-bindgen generate")?;
 
-    // 3. Stage headers + module.modulemap for xcodebuild -create-xcframework.
     let headers_dir = root.join("target/uniffi-headers");
     if headers_dir.exists() {
         fs::remove_dir_all(&headers_dir)
@@ -206,7 +203,6 @@ fn build_xcframework(root: &Path, release: bool, include_ios: bool) -> Result<()
     fs::copy(&generated_modulemap, headers_dir.join("module.modulemap"))
         .map_err(|e| format!("failed to copy modulemap: {e}"))?;
 
-    // 4. Recreate apps/apple/Artifacts/AltingCoreFFI.xcframework.
     let artifacts_dir = root.join("apps/apple/Artifacts");
     fs::create_dir_all(&artifacts_dir)
         .map_err(|e| format!("failed to create {}: {e}", artifacts_dir.display()))?;
@@ -244,7 +240,6 @@ fn build_xcframework(root: &Path, release: bool, include_ios: bool) -> Result<()
     ]);
     run_cmd(&mut xcb_cmd, "xcodebuild -create-xcframework")?;
 
-    // 5. Copy alting_core.swift into apps/apple/Sources/AltingFFI/alting_core.swift.
     let swift_dest_dir = root.join("apps/apple/Sources/AltingFFI");
     fs::create_dir_all(&swift_dest_dir)
         .map_err(|e| format!("failed to create {}: {e}", swift_dest_dir.display()))?;
@@ -316,7 +311,6 @@ fn build_mac_app(root: &Path, opts: BuildOptions) -> Result<(), String> {
     fs::copy(&built_binary, macos_dir.join("AltingMac"))
         .map_err(|e| format!("failed to copy AltingMac binary: {e}"))?;
 
-    // Ensure AppIcon.icns exists (generating via Swift script if missing) and copy into bundle Resources.
     let icns_src = root.join("apps/apple/Resources/AppIcon.icns");
     let icon_script = root.join("scripts/generate-icon.swift");
     if !icns_src.exists() && icon_script.exists() {

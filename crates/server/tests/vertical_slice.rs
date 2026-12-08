@@ -82,7 +82,6 @@ async fn vertical_slice_end_to_end() {
     let (base_url, _dir) = spawn_test_server().await;
     let anon = AltingClient::new(&base_url, None).unwrap();
 
-    // 1. Bootstrap owner creates #general; second bootstrap returns 409 Conflict.
     let boot = anon
         .bootstrap_owner(&BootstrapOwnerRequest {
             username: "jesper".to_string(),
@@ -115,7 +114,6 @@ async fn vertical_slice_end_to_end() {
         .iter()
         .any(|c| c.name.as_deref() == Some("general")));
 
-    // 2. Invite creation + user registration without email + login.
     let invite = owner
         .create_invite(&CreateInviteRequest {
             max_uses: Some(2),
@@ -145,8 +143,6 @@ async fn vertical_slice_end_to_end() {
         .unwrap();
     let alice = anon.with_token(alice_login.token);
 
-    // 3. Bot creation (@friday, AllPublic, Everyone): can read & post in #general without explicit invite,
-    //    can post MessageBlock::ToolTrace, and is denied access to private #secret until invited.
     let bot_res = owner
         .create_agent(&CreateAgentRequest {
             handle: "friday".to_string(),
@@ -163,14 +159,12 @@ async fn vertical_slice_end_to_end() {
     assert_eq!(bot_res.agent.owner_human_id, boot.principal.id);
     let friday = anon.with_token(bot_res.token);
 
-    // Bot can read #general without explicit join
     let general_msgs = friday
         .list_messages("general", &ListMessagesQuery::default())
         .await
         .unwrap();
     assert!(general_msgs.messages.is_empty());
 
-    // Owner creates private #secret channel
     let secret_ch = owner
         .create_channel(&CreateChannelRequest {
             name: "secret".to_string(),
@@ -181,7 +175,6 @@ async fn vertical_slice_end_to_end() {
         .await
         .unwrap();
 
-    // Bot cannot read or post in #secret before being invited
     let denied_read = friday
         .list_messages(secret_ch.id.as_str(), &ListMessagesQuery::default())
         .await;
@@ -203,7 +196,6 @@ async fn vertical_slice_end_to_end() {
         .await
         .unwrap();
 
-    // Search before invite must NOT leak #secret to @friday
     let pre_invite_search = friday
         .search_messages(&SearchQuery {
             q: "supersecret".to_string(),
@@ -214,7 +206,6 @@ async fn vertical_slice_end_to_end() {
         .unwrap();
     assert!(pre_invite_search.hits.is_empty());
 
-    // Invite @friday to #secret -> now allowed
     owner
         .invite_member(secret_ch.id.as_str(), &bot_res.agent.principal.id)
         .await
@@ -225,7 +216,6 @@ async fn vertical_slice_end_to_end() {
         .unwrap();
     assert_eq!(secret_msgs.messages.len(), 1);
 
-    // 4. Thread replies increment reply_count & client_nonce prevents duplicates on retry.
     let root = alice
         .send_message(
             "general",
@@ -283,7 +273,6 @@ async fn vertical_slice_end_to_end() {
     assert_eq!(general_after.messages.len(), 1);
     assert_eq!(general_after.messages[0].reply_count, 1);
 
-    // 5. WebSocket gap-free catch-up across disconnect/reconnect.
     let mut ws1 = alice.connect_ws(0).await.unwrap();
     match ws1.next_frame().await.unwrap().unwrap() {
         ServerFrame::Welcome { .. } => {}
@@ -302,7 +291,6 @@ async fn vertical_slice_end_to_end() {
     }
     ws1.close().await.unwrap();
 
-    // Send a new message while Alice is disconnected
     let missed_msg = owner
         .send_message(
             "general",
@@ -316,7 +304,6 @@ async fn vertical_slice_end_to_end() {
         .await
         .unwrap();
 
-    // Reconnect with last_seq = caught_up_seq -> receives only the missed event
     let mut ws2 = alice.connect_ws(caught_up_seq).await.unwrap();
     match ws2.next_frame().await.unwrap().unwrap() {
         ServerFrame::Welcome { .. } => {}
@@ -335,7 +322,6 @@ async fn vertical_slice_end_to_end() {
     assert_eq!(replayed[0].payload["id"], missed_msg.id.as_str());
     ws2.close().await.unwrap();
 
-    // 6. FTS5 search respects channel authorization.
     let alice_search_secret = alice
         .search_messages(&SearchQuery {
             q: "supersecret".to_string(),
@@ -367,7 +353,6 @@ async fn vertical_slice_end_to_end() {
         .unwrap();
     assert_eq!(alice_search_alting.hits.len(), 2);
 
-    // 7. Emoji reactions appear on MessageView across list_messages, get_thread, search_messages, list_pins, and WS message.updated.
     let mut ws_rx = alice.connect_ws(caught_up_seq).await.unwrap();
     loop {
         if matches!(
@@ -391,7 +376,6 @@ async fn vertical_slice_end_to_end() {
     assert_eq!(after_rocket.reactions[0].emoji, "👍");
     assert_eq!(after_rocket.reactions[1].emoji, "🚀");
 
-    // Verify WS delivered message.updated with reactions populated
     let updated_ws_msg = loop {
         if let ServerFrame::Event { event } = ws_rx.next_frame().await.unwrap().unwrap() {
             if event.event_type == "message.updated"
@@ -406,7 +390,6 @@ async fn vertical_slice_end_to_end() {
     assert_eq!(updated_ws_msg["reactions"][0]["count"], 2);
     ws_rx.close().await.unwrap();
 
-    // Verify list_messages, get_thread, search_messages, and list_pins all attach reactions
     let listed = alice
         .list_messages("general", &ListMessagesQuery::default())
         .await
@@ -440,7 +423,6 @@ async fn vertical_slice_end_to_end() {
     let after_remove = owner.remove_reaction(&root.id, "👍").await.unwrap();
     assert_eq!(after_remove.reactions[0].count, 1);
 
-    // 8. list_principals and 1:1 DMs with dynamic per-caller @handle display name.
     let principals = alice.list_principals().await.unwrap();
     assert_eq!(principals.principals.len(), 3);
     assert!(principals.principals.iter().any(|p| p.handle == "jesper"));
