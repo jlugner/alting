@@ -864,7 +864,6 @@ final class AutomationServer {
         element.isInteractive && !element.isTextInput
     }
 
-    /// Flags controls with empty or off-screen frames and touch targets too small to hit reliably.
     private func collectLayoutWarnings() -> [String] {
         guard let window = keyWindow else { return [] }
         var warnings: [String] = []
