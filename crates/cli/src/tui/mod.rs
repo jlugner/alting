@@ -2571,6 +2571,10 @@ fn spawn_resolve_prompt(
     });
 }
 
+fn opener_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    std::process::Command::new(program)
+}
+
 fn spawn_open_attachment(
     client: AltingClient,
     attachment_id: String,
@@ -2595,7 +2599,7 @@ fn spawn_open_attachment(
                 let opener = "open";
                 #[cfg(not(target_os = "macos"))]
                 let opener = "xdg-open";
-                let _ = std::process::Command::new(opener).arg(&path).spawn();
+                let _ = opener_command(opener).arg(&path).spawn();
                 let _ = tx.send(BackendMsg::Toast(format!("Opened {safe_name}"), false));
             }
             Err(err) => {
@@ -3469,5 +3473,84 @@ mod tests {
             main_wrapped.contains("MAIN_END"),
             "channel composer clipped the wrapped tail:\n{main_wrapped}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opener_child_has_null_stdio_and_its_own_session() {
+        let report = std::env::temp_dir().join(format!(
+            "alting-opener-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let script = concat!(
+            "fd0=$(readlink /proc/self/fd/0); ",
+            "fd1=$(readlink /proc/self/fd/1); ",
+            "fd2=$(readlink /proc/self/fd/2); ",
+            "printf '%s\\n%s\\n%s\\n' \"$fd0\" \"$fd1\" \"$fd2\" > \"$1\"; ",
+            "exec sleep 30",
+        );
+        let child = opener_command("sh")
+            .arg("-c")
+            .arg(script)
+            .arg("sh")
+            .arg(&report)
+            .spawn()
+            .unwrap();
+        let child = KillChild(child);
+        let body = wait_for_report(&report);
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.0.id())).unwrap();
+        let (session, tty) = linux_session_and_tty(&stat);
+        let parent_session = unsafe { libc::getsid(0) };
+        drop(child);
+        let _ = std::fs::remove_file(&report);
+        let lines: Vec<_> = body.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        assert_eq!(
+            lines,
+            ["/dev/null", "/dev/null", "/dev/null"],
+            "opener stdio must be /dev/null, got {body:?}"
+        );
+        assert_ne!(
+            session, parent_session,
+            "opener must leave the TUI session (child {session}, parent {parent_session})"
+        );
+        assert_eq!(tty, 0, "opener must have no controlling terminal");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_report(path: &std::path::Path) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if text.lines().count() >= 3 {
+                    return text;
+                }
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("opener did not write {}", path.display());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_session_and_tty(stat: &str) -> (i32, i32) {
+        let rest = stat.rsplit_once(')').unwrap().1;
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        (fields[3].parse().unwrap(), fields[4].parse().unwrap())
+    }
+
+    #[cfg(target_os = "linux")]
+    struct KillChild(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for KillChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 }
