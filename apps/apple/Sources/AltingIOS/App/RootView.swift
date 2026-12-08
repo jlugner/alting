@@ -67,7 +67,6 @@ private struct WorkspaceShell: View {
                         }
                 }
                 .onChange(of: uiState.compactPath) { old, new in
-                    // Swipe-back off the thread/pins page closes it, like the iPad close button.
                     if old.contains(.inspector) && !new.contains(.inspector) && uiState.inspectorMode != .hidden {
                         uiState.closeInspector(in: workspace)
                     }

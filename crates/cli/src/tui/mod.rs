@@ -127,6 +127,10 @@ enum BackendMsg {
 /// the kitty protocol keeps one flag stack per screen.
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 
+const MODIFIED_ENTER_AND_SHIFTED_ALT: KeyboardEnhancementFlags =
+    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        .union(KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS);
+
 fn pop_keyboard_enhancement() {
     if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
@@ -146,15 +150,10 @@ impl TerminalGuard {
         if enable_mouse {
             execute!(stdout, EnableMouseCapture)?;
         }
-        // Lets kitty-protocol terminals report Option/Shift+Enter as CSI 13;3u / 13;2u
-        // instead of a bare CR. Alternate keys keep Alt+Shift text shifted.
         if matches!(supports_keyboard_enhancement(), Ok(true)) {
             execute!(
                 stdout,
-                PushKeyboardEnhancementFlags(
-                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
-                )
+                PushKeyboardEnhancementFlags(MODIFIED_ENTER_AND_SHIFTED_ALT)
             )?;
             KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
         }
@@ -592,6 +591,10 @@ fn ctrl_u_action(surface: KeySurface, update_available: bool) -> CtrlU {
     }
 }
 
+fn relaunch_exe_path() -> io::Result<PathBuf> {
+    std::env::current_exe().map(crate::strip_deleted_exe_suffix)
+}
+
 fn request_in_app_update(state: &mut AppState, tx: &mpsc::UnboundedSender<BackendMsg>) {
     if state
         .update
@@ -601,10 +604,8 @@ fn request_in_app_update(state: &mut AppState, tx: &mpsc::UnboundedSender<Backen
         state.modal = Some(Modal::Update);
         return;
     }
-    // install(1) unlinks the running binary. Resolve the on-disk path first.
-    // After that, /proc/self/exe ends in " (deleted)" and exec returns ENOENT.
-    let exe = match std::env::current_exe() {
-        Ok(path) => crate::strip_deleted_exe_suffix(path),
+    let exe = match relaunch_exe_path() {
+        Ok(path) => path,
         Err(err) => {
             state.update = Some(crate::self_update::UpdateSession::failed_immediate(
                 PathBuf::new(),
@@ -3124,9 +3125,9 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel::<BackendMsg>();
         state.composer.set_text("a");
         for (modifiers, expected) in [
-            (KeyModifiers::ALT, "a\n"),     // ESC CR, or CSI 13;3u
-            (KeyModifiers::SHIFT, "a\n\n"), // CSI 13;2u
-            (KeyModifiers::NONE, ""),       // bare CR: sent, composer cleared
+            (KeyModifiers::ALT, "a\n"),
+            (KeyModifiers::SHIFT, "a\n\n"),
+            (KeyModifiers::NONE, ""),
         ] {
             handle_composer_key(
                 KeyEvent::new(KeyCode::Enter, modifiers),

@@ -62,7 +62,6 @@ pub fn build_core_staticlib(root: &Path, target: &str, release: bool) -> Result<
 }
 
 pub fn build_ios_app(root: &Path, release: bool, device: bool) -> Result<(), String> {
-    // Resolve signing before the long build so a missing profile fails fast.
     let signing = if device { Some(DeviceSigning::resolve()?) } else { None };
     build_xcframework(root, release, true)?;
 
@@ -143,11 +142,11 @@ pub fn build_ios_app(root: &Path, release: bool, device: bool) -> Result<(), Str
 }
 
 fn render_icons(root: &Path, app_bundle: &Path) -> Result<(), String> {
-    // Full-bleed square (iOS applies its own mask); regenerate with `swift scripts/generate-icon.swift`.
     let master = root.join("apps/apple/Resources/AppIcon-ios.png");
     if !master.exists() {
         return Err(format!(
-            "missing master icon {} (run `swift scripts/generate-icon.swift`)",
+            "missing master icon {} (run `swift scripts/generate-icon.swift`; \
+             the master icon must be a full-bleed square because iOS applies the mask)",
             master.display()
         ));
     }
@@ -199,7 +198,6 @@ impl DeviceSigning {
             }
         };
 
-        // Prefer an exact app ID over a wildcard, then the profile that expires last.
         let mut best: Option<(bool, String, PathBuf, PathBuf)> = None;
         for (index, profile) in candidates.iter().enumerate() {
             let decoded = scratch.join(format!("profile-{index}.plist"));
@@ -224,7 +222,12 @@ impl DeviceSigning {
             }
             let better = match &best {
                 None => true,
-                Some((best_exact, best_expires, _, _)) => (exact, &expires) > (*best_exact, best_expires),
+                Some((best_exact, best_expires, _, _)) => prefer_exact_bundle_id_then_latest_expiry(
+                    exact,
+                    &expires,
+                    *best_exact,
+                    best_expires,
+                ),
             };
             if better {
                 best = Some((exact, expires, profile.clone(), entitlements));
@@ -239,6 +242,15 @@ impl DeviceSigning {
         })?;
         Ok(Self { identity, profile, entitlements })
     }
+}
+
+fn prefer_exact_bundle_id_then_latest_expiry(
+    exact: bool,
+    expires: &str,
+    best_exact: bool,
+    best_expires: &str,
+) -> bool {
+    (exact, expires) > (best_exact, best_expires)
 }
 
 fn plist_raw(plist: &Path, key_path: &str) -> Option<String> {

@@ -22,6 +22,8 @@ struct SidebarView: View {
     @State private var lastInviteCode: String?
     @State private var inviteError: String?
 
+    private let trafficLightStripHeight: CGFloat = 38
+
     private var standardChannels: [FfiChannel] {
         workspace.channels
             .filter { !$0.isArchived && ($0.kind == .public || $0.kind == .private) }
@@ -101,7 +103,6 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Clear strip for the traffic lights (x ≈ 14…66) + sidebar minimize toggle.
             ZStack(alignment: .trailing) {
                 WindowDragRegion()
 
@@ -114,7 +115,7 @@ struct SidebarView: View {
                     .padding(.trailing, 10)
                 }
             }
-            .frame(height: 38)
+            .frame(height: trafficLightStripHeight)
 
             workspaceHeader
                 .padding(.horizontal, 10)
@@ -184,8 +185,6 @@ struct SidebarView: View {
             ProfileSettingsSheet(appModel: appModel, workspace: workspace)
         }
     }
-
-    // MARK: Workspace header
 
     private var workspaceHeader: some View {
         HStack(spacing: 4) {
@@ -334,8 +333,6 @@ struct SidebarView: View {
         .frame(width: 248)
     }
 
-    // MARK: Helpers
-
     private var currentUserPrincipal: FfiPrincipal {
         workspace.currentPrincipal ?? FfiPrincipal(
             id: workspace.server.principalId,
@@ -406,8 +403,6 @@ struct SidebarView: View {
         }
     }
 }
-
-// MARK: - Sidebar building blocks
 
 private struct SidebarDirectEntry: Identifiable {
     let id: String

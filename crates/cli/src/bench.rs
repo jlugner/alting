@@ -286,10 +286,12 @@ fn plan_thread_replies(total_messages: usize, requested_threads: usize) -> Vec<u
     let mut used_replies = 0usize;
 
     for idx in 0..max_threads {
-        let desired = 3 + (idx % 3); // 3, 4, or 5 replies
+        let desired = 3 + (idx % 3);
         let remaining_threads = max_threads - idx - 1;
-        // Reserve at least 1 root message per populated thread plus remaining roots/replies.
-        let min_reserve_for_rest = max_threads + remaining_threads * 3;
+        let roots_for_every_planned_thread = max_threads;
+        let min_replies_for_threads_not_yet_planned = remaining_threads * 3;
+        let min_reserve_for_rest =
+            roots_for_every_planned_thread + min_replies_for_threads_not_yet_planned;
         let max_allowed = total_messages.saturating_sub(used_replies + min_reserve_for_rest);
         if max_allowed < 3 {
             break;
@@ -434,7 +436,7 @@ fn build_channel_messages(channel: &str, count: usize) -> Vec<PlannedMessage> {
     let authors = [AuthorRole::Human, AuthorRole::Grok, AuthorRole::ClawOps];
 
     while out.len() < count {
-        let burst_len = (2 + (idx % 3)).min(count - out.len()); // 2..=4 consecutive messages
+        let burst_len = (2 + (idx % 3)).min(count - out.len());
         let author = authors[(idx / 2) % authors.len()];
 
         for step in 0..burst_len {
@@ -508,7 +510,6 @@ async fn send_interactive_prompts(
     let prompt_sender = bots.claw_ops.as_ref().unwrap_or(human_client);
     let mut created = 0usize;
 
-    // 1. Pending owner-approval prompt
     let pending_prompt = prompt_sender
         .create_prompt(&CreatePromptRequest {
             channel: primary_channel.clone(),
@@ -539,7 +540,6 @@ async fn send_interactive_prompts(
         sent_messages.push((primary_channel.clone(), thread.root_message));
     }
 
-    // 2. Prompt that we resolve immediately so UI shows both pending and resolved cards
     let resolved_prompt = prompt_sender
         .create_prompt(&CreatePromptRequest {
             channel: secondary_channel.clone(),
@@ -620,14 +620,11 @@ async fn run_seed(
     let prompt_slots = if messages >= 12 { 2 } else { 0 };
     let top_level_count = messages.saturating_sub(total_replies + prompt_slots);
 
-    // Distribute top-level messages across channels.
     let mut per_channel_counts = vec![0usize; channel_names.len()];
     for i in 0..top_level_count {
         per_channel_counts[i % channel_names.len()] += 1;
     }
 
-    // Phase 1: Send per-channel bursts concurrently (1 task per channel, bounded by 8)
-    // so consecutive messages in a burst stay contiguous within each channel.
     let sem = Arc::new(Semaphore::new(MAX_SEED_CONCURRENCY));
     let mut channel_join = JoinSet::new();
 
@@ -676,14 +673,11 @@ async fn run_seed(
 
     let mut messages_sent = all_top_level.len();
 
-    // Ensure at least one rich ToolTrace/Diff/Checklist block even for small --messages runs
-    // and create + resolve interactive prompts.
     if prompt_slots > 0 {
         messages_sent +=
             send_interactive_prompts(&client, &bots, &channel_names, &mut all_top_level).await?;
     }
 
-    // Phase 2: Pins and reactions (bounded concurrency 8)
     let mut meta_join = JoinSet::new();
     let mut pinned_channels = std::collections::HashSet::new();
     let reactions = ["👍", "🚀", "👀", "✅", "🔥"];
@@ -733,7 +727,6 @@ async fn run_seed(
         res??;
     }
 
-    // Phase 3: Threaded conversations (bounded concurrency 8)
     let mut thread_join = JoinSet::new();
     let mut threads_populated = 0usize;
 
@@ -901,6 +894,27 @@ async fn run_burst(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_thread_replies_keeps_a_root_and_three_replies_for_each_later_thread() {
+        for (total_messages, requested_threads) in [(16, 4), (17, 4), (20, 4)] {
+            let plan = plan_thread_replies(total_messages, requested_threads);
+            let threads_that_fit = requested_threads.min(total_messages / 4);
+            assert_eq!(plan.len(), threads_that_fit, "{total_messages}");
+            let mut replies_already_planned = 0usize;
+            for (idx, &replies) in plan.iter().enumerate() {
+                assert!(replies >= 3, "{total_messages} thread {idx}");
+                let later_threads = plan.len() - idx - 1;
+                let messages_needed =
+                    replies_already_planned + replies + plan.len() + later_threads * 3;
+                assert!(
+                    total_messages >= messages_needed,
+                    "{total_messages} thread {idx} took {replies}"
+                );
+                replies_already_planned += replies;
+            }
+        }
+    }
 
     #[test]
     fn thread_reply_plan_respects_budget_and_reply_bounds() {

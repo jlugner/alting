@@ -65,8 +65,6 @@ final class AutomationServer {
         #endif
     }
 
-    // MARK: - Connections
-
     private nonisolated func accept(_ connection: NWConnection) {
         connection.start(queue: networkQueue)
         read(connection, buffer: Data())
@@ -121,8 +119,6 @@ final class AutomationServer {
             return AutomationHTTP.error(status: 404, "Unknown endpoint \(request.method) \(request.path)")
         }
     }
-
-    // MARK: - Read endpoints
 
     private func handleHealth() -> Data {
         let workspace = appModel.activeWorkspace
@@ -237,18 +233,15 @@ final class AutomationServer {
             return AutomationHTTP.error(status: 500, "Key window unavailable")
         }
 
-        // Let SwiftUI settle (sheet presentation, appearance changes) before capturing.
-        try? await Task.sleep(for: .milliseconds(180))
+        await waitForSheetsAndAppearanceToRender()
         window.layoutIfNeeded()
 
         let bounds = window.bounds
         let format = UIGraphicsImageRendererFormat()
         format.scale = window.screen.scale
         format.opaque = true
-        // The keyboard renders out of process; its host windows draw as opaque black, so skip them
-        // (state.keyboard_visible reports it; `xcrun simctl io booted screenshot` includes it).
         let windows = scene.windows
-            .filter { !$0.isHidden && $0.bounds.width > 0 && !Self.isKeyboardHostWindow($0) }
+            .filter { !$0.isHidden && $0.bounds.width > 0 && !Self.isOutOfProcessKeyboardWindow($0) }
             .sorted { $0.windowLevel < $1.windowLevel }
         let image = UIGraphicsImageRenderer(bounds: bounds, format: format).image { context in
             UIColor.systemBackground.resolvedColor(with: window.traitCollection).setFill()
@@ -269,7 +262,6 @@ final class AutomationServer {
             return AutomationHTTP.error(status: 500, "Failed to write screenshot: \(error.localizedDescription)")
         }
 
-        // width/height are ignored: the device screen fixes the size (pick another simulator instead).
         return AutomationHTTP.json([
             "ok": true,
             "path": url.path,
@@ -279,8 +271,6 @@ final class AutomationServer {
             "has_sheet": uiState.presentedSheet != nil || uiState.inspectorMode != .hidden,
         ])
     }
-
-    // MARK: - Actions
 
     private func handleAction(_ request: AutomationHTTP.Request) async -> Data {
         let body: [String: Any]
@@ -300,7 +290,6 @@ final class AutomationServer {
             if let response = try await perform(action, body) {
                 return response
             }
-            // Report state after any push/pop the action started has finished animating.
             await uiState.waitForNavigationToSettle()
             return actionOk()
         } catch let error as AutomationError {
@@ -339,7 +328,6 @@ final class AutomationServer {
             let workspace = try requireWorkspace()
             let query = try string(body, "channel")
             let normalized = query.hasPrefix("#") ? String(query.dropFirst()) : query
-            // Right after launch the workspace may still be connecting; give the channel list a moment.
             for _ in 0..<50 where workspace.channels.isEmpty {
                 try? await Task.sleep(for: .milliseconds(100))
             }
@@ -697,10 +685,7 @@ final class AutomationServer {
         ])
     }
 
-    // MARK: - Perf
-
     private func handlePerf() async -> Data {
-        // The scroll sweep measures the channel timeline, which on iPhone is a pushed page.
         if appModel.activeWorkspace?.selectedChannelId != nil {
             uiState.showChannelDetail()
             await uiState.waitForNavigationToSettle()
@@ -777,8 +762,6 @@ final class AutomationServer {
         ])
     }
 
-    // MARK: - Helpers
-
     private struct AutomationError: Error {
         let status: Int
         let message: String
@@ -826,7 +809,11 @@ final class AutomationServer {
         keyWindow?.findFirstResponder() != nil
     }
 
-    private static func isKeyboardHostWindow(_ window: UIWindow) -> Bool {
+    private func waitForSheetsAndAppearanceToRender() async {
+        try? await Task.sleep(for: .milliseconds(180))
+    }
+
+    private static func isOutOfProcessKeyboardWindow(_ window: UIWindow) -> Bool {
         let name = String(describing: type(of: window))
         return name.contains("Keyboard") || name.contains("TextEffects")
     }
@@ -873,7 +860,10 @@ final class AutomationServer {
         window?.traitCollection.userInterfaceStyle == .dark ? "dark" : "light"
     }
 
-    /// Flags controls with empty or off-screen frames and touch targets too small to hit reliably.
+    private func excludesTextInputLineBox(_ element: AccessibilityWalker.Element) -> Bool {
+        element.isInteractive && !element.isTextInput
+    }
+
     private func collectLayoutWarnings() -> [String] {
         guard let window = keyWindow else { return [] }
         var warnings: [String] = []
@@ -895,9 +885,7 @@ final class AutomationServer {
         }
         walk(window, insideScroll: false)
 
-        // Text inputs report their line height; their tap area is the surrounding field chrome.
-        for element in AccessibilityWalker.collect(in: [window])
-            where element.isInteractive && !element.isTextInput {
+        for element in AccessibilityWalker.collect(in: [window]) where excludesTextInputLineBox(element) {
             let frame = element.frame
             if frame.width <= 0 || frame.height <= 0 {
                 warnings.append("Zero-sized accessible '\(element.label)'")

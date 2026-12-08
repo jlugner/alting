@@ -297,7 +297,6 @@ async fn ffi_bootstrap_connect_and_receive_message_upserted() {
     assert_eq!(dm.kind, FfiChannelKind::Dm);
     assert_eq!(dm.name.as_deref(), Some("@alice"));
 
-    // Upload avatar, update my profile, update agent avatar, and send attachment-only message via FFI
     let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRffi-png".to_vec();
     let avatar = session
         .upload_attachment(

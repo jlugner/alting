@@ -63,8 +63,6 @@ struct ChannelView: View {
         }
     }
 
-    // MARK: - Timeline
-
     private func timeline(_ channel: FfiChannel) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -145,8 +143,6 @@ struct ChannelView: View {
         .padding(.vertical, 60)
     }
 
-    // MARK: - Composer
-
     private func composerBar(_ channel: FfiChannel) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if let activity = workspace.activitySummary {
@@ -175,8 +171,6 @@ struct ChannelView: View {
         .background(.bar)
         .animation(.spring(duration: 0.3), value: workspace.activitySummary)
     }
-
-    // MARK: - Toolbar
 
     @ToolbarContentBuilder
     private func toolbar(_ channel: FfiChannel) -> some ToolbarContent {

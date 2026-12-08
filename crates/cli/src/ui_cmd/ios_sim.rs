@@ -41,15 +41,22 @@ pub fn launch(
         simctl(&["bootstatus", &simulator.udid, "-b"])?;
     }
     simctl(&["install", &simulator.udid, &app.to_string_lossy()])?;
+    launch_logging_to_file(&simulator.udid, port, data_dir, log_path)
+}
 
-    // simctl's --stdout/--stderr don't capture reliably, so the app appends to --log-file itself.
+fn launch_logging_to_file(
+    udid: &str,
+    port: u16,
+    data_dir: Option<&Path>,
+    log_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::File::create(log_path)?;
     let log = absolute(log_path).to_string_lossy().into_owned();
     let port_arg = port.to_string();
     let mut args = vec![
         "launch",
         "--terminate-running-process",
-        &simulator.udid,
+        udid,
         BUNDLE_ID,
         "--automation-port",
         &port_arg,
@@ -85,19 +92,7 @@ fn resolve_simulator(requested: Option<&str>) -> Result<Simulator, Box<dyn std::
             }
         }
     }
-    // Newest runtime first so the default lands on the latest iPhone.
-    simulators.sort_by(|a, b| b.runtime.cmp(&a.runtime));
-
-    let found = match requested {
-        Some(wanted) => simulators
-            .iter()
-            .filter(|sim| sim.udid == wanted || sim.name.eq_ignore_ascii_case(wanted))
-            .max_by_key(|sim| sim.booted),
-        None => simulators
-            .iter()
-            .find(|sim| sim.booted)
-            .or_else(|| simulators.iter().find(|sim| sim.name.starts_with("iPhone"))),
-    };
+    let found = select_simulator(&mut simulators, requested);
     let Some(found) = found else {
         let names: Vec<_> = simulators.iter().map(|sim| sim.name.as_str()).collect();
         return Err(format!(
@@ -113,6 +108,23 @@ fn resolve_simulator(requested: Option<&str>) -> Result<Simulator, Box<dyn std::
         runtime: found.runtime.clone(),
         booted: found.booted,
     })
+}
+
+fn select_simulator<'a>(
+    simulators: &'a mut [Simulator],
+    requested: Option<&str>,
+) -> Option<&'a Simulator> {
+    simulators.sort_by(|a, b| b.runtime.cmp(&a.runtime));
+    match requested {
+        Some(wanted) => simulators
+            .iter()
+            .filter(|sim| sim.udid == wanted || sim.name.eq_ignore_ascii_case(wanted))
+            .max_by_key(|sim| sim.booted),
+        None => simulators
+            .iter()
+            .find(|sim| sim.booted)
+            .or_else(|| simulators.iter().find(|sim| sim.name.starts_with("iPhone"))),
+    }
 }
 
 fn simctl(args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
@@ -142,5 +154,51 @@ fn absolute(path: &Path) -> std::path::PathBuf {
         std::env::current_dir()
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{select_simulator, Simulator};
+
+    fn simulator(name: &str, runtime: &str, booted: bool) -> Simulator {
+        Simulator {
+            udid: name.to_string(),
+            name: name.to_string(),
+            runtime: runtime.to_string(),
+            booted,
+        }
+    }
+
+    #[test]
+    fn default_simulator_prefers_the_newest_iphone_runtime() {
+        let mut newest_booted = [
+            simulator("iPhone 15", "iOS-17-5", true),
+            simulator("iPad Pro", "iOS-18-5", false),
+            simulator("iPhone 16", "iOS-18-5", true),
+        ];
+        assert_eq!(
+            select_simulator(&mut newest_booted, None).map(|sim| sim.name.as_str()),
+            Some("iPhone 16")
+        );
+
+        let mut older_booted = [
+            simulator("iPhone 16", "iOS-18-5", false),
+            simulator("iPhone 15", "iOS-17-5", true),
+        ];
+        assert_eq!(
+            select_simulator(&mut older_booted, None).map(|sim| sim.name.as_str()),
+            Some("iPhone 15")
+        );
+
+        let mut none_booted = [
+            simulator("iPhone 15", "iOS-17-5", false),
+            simulator("iPad Pro", "iOS-18-5", false),
+            simulator("iPhone 16", "iOS-18-4", false),
+        ];
+        assert_eq!(
+            select_simulator(&mut none_booted, None).map(|sim| sim.name.as_str()),
+            Some("iPhone 16")
+        );
     }
 }

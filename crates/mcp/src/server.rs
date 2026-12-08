@@ -17,10 +17,10 @@ impl<B: ChatBackend> McpServer<B> {
     }
 
     pub async fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
-        let id = match req.id {
-            Some(id) => id,
-            None => return None, // Notification (e.g. notifications/initialized)
-        };
+        if req.is_notification() {
+            return None;
+        }
+        let id = req.id.unwrap();
 
         let params = req.params.unwrap_or_else(|| json!({}));
 

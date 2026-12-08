@@ -128,12 +128,12 @@ final class IOSUiState {
 
     func showChannelDetail() {
         if desiredCompactPath.isEmpty {
-            requestCompactPath([.channel])
+            requestCompactPathAfterTransition([.channel])
         }
     }
 
     func showSidebar() {
-        requestCompactPath([])
+        requestCompactPathAfterTransition([])
     }
 
     /// Whether the channel list is on screen: iPhone root page, or the iPad sidebar column.
@@ -167,11 +167,6 @@ final class IOSUiState {
         }
     }
 
-    // MARK: - iPhone navigation path
-
-    /// UINavigationController drops a push that starts while another transition is animating,
-    /// and SwiftUI then rewrites the path to match. Path changes are therefore serialized:
-    /// one requested mid-transition is applied once UIKit reports the transition finished.
     private var lastPathApply = Date.distantPast
     private var pendingCompactPath: [CompactRoute]?
     private var pendingPathTask: Task<Void, Never>?
@@ -185,7 +180,7 @@ final class IOSUiState {
         Date().timeIntervalSince(lastPathApply) < 0.2 || Self.isAnyNavigationTransitionActive()
     }
 
-    private func requestCompactPath(_ path: [CompactRoute]) {
+    private func requestCompactPathAfterTransition(_ path: [CompactRoute]) {
         pendingPathTask?.cancel()
         guard isNavigationBusy else {
             applyCompactPath(path)
@@ -226,9 +221,9 @@ final class IOSUiState {
     private func syncCompactPathWithInspector() {
         let hasInspector = desiredCompactPath.last == .inspector
         if inspectorMode != .hidden && !hasInspector {
-            requestCompactPath([.channel, .inspector])
+            requestCompactPathAfterTransition([.channel, .inspector])
         } else if inspectorMode == .hidden && hasInspector {
-            requestCompactPath(Array(desiredCompactPath.dropLast()))
+            requestCompactPathAfterTransition(Array(desiredCompactPath.dropLast()))
         }
     }
 

@@ -155,7 +155,6 @@ async fn local_attachments_acl_limits_avatars_and_attachment_only_messages() {
         .unwrap();
     let alice = anon.with_token(alice_reg.token);
 
-    // 1. Avatar upload with magic-byte sniffing (application/octet-stream -> image/png)
     let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png-payload".to_vec();
     let avatar = owner
         .upload_attachment(
@@ -176,7 +175,6 @@ async fn local_attachments_acl_limits_avatars_and_attachment_only_messages() {
     let downloaded_avatar = alice.download_attachment(avatar.id.as_str()).await.unwrap();
     assert_eq!(downloaded_avatar, png_bytes);
 
-    // Non-image avatar upload must fail with 400
     let bad_avatar = owner
         .upload_attachment(
             "notes.txt",
@@ -191,7 +189,6 @@ async fn local_attachments_acl_limits_avatars_and_attachment_only_messages() {
         Err(ClientError::Api { status: 400, .. })
     ));
 
-    // 2. PATCH /api/v1/auth/me updates display_name, bio, and avatar_url (and clears it)
     let updated_me = owner
         .update_my_profile(&UpdateProfileRequest {
             display_name: Some("Jesper Lugner".to_string()),
@@ -215,7 +212,6 @@ async fn local_attachments_acl_limits_avatars_and_attachment_only_messages() {
     assert!(cleared_me.avatar_url.is_none());
     assert_eq!(cleared_me.display_name, "Jesper Lugner");
 
-    // 3. Bot avatar update via PATCH /api/v1/agents/{id} (and bot denied /auth/me)
     let bot_res = owner
         .create_agent(&CreateAgentRequest {
             handle: "media-bot".to_string(),
@@ -267,7 +263,6 @@ async fn local_attachments_acl_limits_avatars_and_attachment_only_messages() {
         .unwrap();
     assert!(cleared_bot.principal.avatar_url.is_none());
 
-    // 4. Channel attachments & private channel ACL enforcement
     let secret = owner
         .create_channel(&CreateChannelRequest {
             name: "secret-media".to_string(),
@@ -321,7 +316,6 @@ async fn local_attachments_acl_limits_avatars_and_attachment_only_messages() {
         .unwrap();
     assert_eq!(allowed_download, secret_payload);
 
-    // Check download response headers directly
     let http = reqwest::Client::new();
     let raw_resp = http
         .get(format!("{base_url}{}", secret_att.url))
@@ -339,7 +333,6 @@ async fn local_attachments_acl_limits_avatars_and_attachment_only_messages() {
         "attachment; filename=\"runbook.txt\""
     );
 
-    // 5. Payload too large (413)
     let too_big = vec![0x41u8; 2049];
     let limit_err = owner
         .upload_attachment(
@@ -355,7 +348,6 @@ async fn local_attachments_acl_limits_avatars_and_attachment_only_messages() {
         Err(ClientError::Api { status: 413, .. })
     ));
 
-    // 6. Attachment-only message (empty body + AttachmentRef block)
     let general_att = owner
         .upload_attachment(
             "screenshot.png",
@@ -399,7 +391,6 @@ async fn local_attachments_acl_limits_avatars_and_attachment_only_messages() {
             )
     }));
 
-    // Empty body without blocks is still rejected
     let empty_msg_err = owner
         .send_message(
             "general",
@@ -447,7 +438,6 @@ async fn s3_sigv4_blob_store_roundtrip_and_server_integration() {
     );
     assert_eq!(store.backend_kind(), StorageBackendKind::S3);
 
-    // Direct BlobStore put / get / delete roundtrip
     let payload = b"hello-s3-sigv4-world".to_vec();
     store
         .put_object("channels/chn_test/att_test", &payload, "text/plain")
@@ -462,7 +452,6 @@ async fn s3_sigv4_blob_store_roundtrip_and_server_integration() {
         .unwrap();
     assert!(store.get_object("channels/chn_test/att_test").await.is_err());
 
-    // Verify SigV4 headers recorded on PUT, GET, DELETE
     {
         let reqs = mock_state.requests.lock().await;
         assert!(reqs.len() >= 3);
@@ -491,7 +480,6 @@ async fn s3_sigv4_blob_store_roundtrip_and_server_integration() {
         );
     }
 
-    // Full server upload + download backed by S3 BlobStore
     let (base_url, _dir) = spawn_server_with_storage(store, 50 * 1024 * 1024).await;
     let anon = AltingClient::new(&base_url, None).unwrap();
     let health = anon.health().await.unwrap();
@@ -541,7 +529,6 @@ async fn release_manifest_download_and_traversal_guard() {
     let base_url = format!("http://{addr}");
     let http = reqwest::Client::new();
 
-    // 1. Missing manifest -> 404
     let missing_resp = http
         .get(format!("{base_url}/api/v1/releases/latest"))
         .send()
@@ -549,7 +536,6 @@ async fn release_manifest_download_and_traversal_guard() {
         .unwrap();
     assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
 
-    // 2. Publish manifest + zip/dmg artifacts
     let zip_bytes = b"PK\x03\x04alting-fake-zip-archive".to_vec();
     let dmg_bytes = b"koly-alting-fake-dmg-image".to_vec();
     std::fs::write(releases_dir.join("Alting-0.1.0-macos.zip"), &zip_bytes).unwrap();
@@ -569,7 +555,6 @@ async fn release_manifest_download_and_traversal_guard() {
     )
     .unwrap();
 
-    // Public GET /api/v1/releases/latest succeeds without auth
     let latest_resp = http
         .get(format!("{base_url}/api/v1/releases/latest"))
         .send()
@@ -588,7 +573,6 @@ async fn release_manifest_download_and_traversal_guard() {
         Some("/api/v1/releases/download/Alting-0.1.0.dmg")
     );
 
-    // 3. Download .zip and .dmg artifacts with expected headers
     let zip_resp = http
         .get(format!("{base_url}{}", manifest.zip_url))
         .send()
@@ -629,7 +613,6 @@ async fn release_manifest_download_and_traversal_guard() {
     );
     assert_eq!(dmg_resp.bytes().await.unwrap().as_ref(), dmg_bytes.as_slice());
 
-    // 4. Missing valid artifact -> 404
     let not_found_resp = http
         .get(format!("{base_url}/api/v1/releases/download/Alting-9.9.9.zip"))
         .send()
@@ -637,7 +620,6 @@ async fn release_manifest_download_and_traversal_guard() {
         .unwrap();
     assert_eq!(not_found_resp.status(), StatusCode::NOT_FOUND);
 
-    // 5. Traversal & invalid extension guards -> 400
     for bad_name in [
         "latest.json",
         "evil.exe",

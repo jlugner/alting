@@ -8,14 +8,16 @@ struct InspectorContent: View {
     @Bindable var uiState: IOSUiState
     let isColumn: Bool
 
+    private var showsInspectorCloseButton: Bool {
+        uiState.inspectorMode != .hidden
+    }
+
     var body: some View {
         if isColumn {
             NavigationStack {
                 panel
                     .toolbar {
-                        // iPadOS merges inspector toolbar items into the main bar even while the
-                        // inspector is closed, so only offer Close while it is open.
-                        if uiState.inspectorMode != .hidden {
+                        if showsInspectorCloseButton {
                         ToolbarItem(placement: .topBarTrailing) {
                             Button {
                                 uiState.closeInspector(in: workspace)
@@ -165,10 +167,10 @@ private struct PinsPanel: View {
                             .padding(.bottom, 6)
                             .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .onTapGesture {
-                                jump(to: message)
+                                showJumpOnTimeline(to: message)
                             }
                             .accessibilityAction(named: "Jump to Message") {
-                                jump(to: message)
+                                showJumpOnTimeline(to: message)
                             }
                         }
                     }
@@ -183,12 +185,11 @@ private struct PinsPanel: View {
         }
     }
 
-    private func jump(to message: FfiMessage) {
+    private func showJumpOnTimeline(to message: FfiMessage) {
         guard workspace.messages.contains(where: { $0.id == message.id }) else { return }
         uiState.highlightedMessageId = message.id
         uiState.scrollToMessageRequest = message.id
         if sizeClass == .compact {
-            // On iPhone the timeline is the previous page: go back so the jump is visible.
             uiState.closeInspector(in: workspace)
         }
     }

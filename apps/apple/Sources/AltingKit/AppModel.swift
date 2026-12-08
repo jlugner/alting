@@ -149,8 +149,6 @@ public final class AppModel {
         try? SavedServerStore.save(workspaces.map(\.server), baseDirectory: dataDirectory)
     }
 
-    // MARK: - Private helpers
-
     private func requireEngine() throws -> FfiClientEngine {
         guard let engine else {
             throw WorkspaceError.engineUnavailable
