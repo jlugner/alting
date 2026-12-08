@@ -13,8 +13,9 @@ use alting_protocol::{
 use clap::Args;
 use crossterm::{
     event::{
-        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, EventStream, KeyCode, KeyEvent, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
+        KeyboardEnhancementFlags, MouseButton,
         MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
@@ -120,6 +121,7 @@ enum BackendMsg {
         ok: bool,
         detail: String,
     },
+    OpenerStarted,
 }
 
 /// Whether this process pushed kitty keyboard flags that are still active. Shared (not a
@@ -139,6 +141,7 @@ fn pop_keyboard_enhancement() {
 
 struct TerminalGuard {
     mouse_enabled: bool,
+    focus_enabled: bool,
     restore_screen: bool,
 }
 
@@ -157,8 +160,10 @@ impl TerminalGuard {
             )?;
             KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
         }
+        let focus_enabled = execute!(stdout, EnableFocusChange).is_ok();
         Ok(Self {
             mouse_enabled: enable_mouse,
+            focus_enabled,
             restore_screen: true,
         })
     }
@@ -171,6 +176,9 @@ impl TerminalGuard {
             let _ = execute!(stdout, DisableMouseCapture);
         }
         pop_keyboard_enhancement();
+        if self.focus_enabled {
+            let _ = execute!(stdout, DisableFocusChange);
+        }
         let _ = execute!(stdout, DisableBracketedPaste);
     }
 }
@@ -186,6 +194,9 @@ impl Drop for TerminalGuard {
             let _ = execute!(stdout, DisableMouseCapture);
         }
         pop_keyboard_enhancement();
+        if self.focus_enabled {
+            let _ = execute!(stdout, DisableFocusChange);
+        }
         let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
     }
 }
@@ -205,6 +216,7 @@ pub async fn run_tui(
         let _ = execute!(
             io::stdout(),
             DisableMouseCapture,
+            DisableFocusChange,
             DisableBracketedPaste,
             LeaveAlternateScreen
         );
@@ -261,10 +273,15 @@ pub async fn run_tui(
 
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut full_repaint = false;
     spawn_update_checker(tx.clone());
 
     loop {
         state.expire_ephemeral();
+        if full_repaint {
+            terminal.clear()?;
+            full_repaint = false;
+        }
         terminal.draw(|f| ui::draw(f, &mut state))?;
 
         if state.should_quit {
@@ -279,7 +296,7 @@ pub async fn run_tui(
             }
             maybe_msg = rx.recv() => {
                 if let Some(msg) = maybe_msg {
-                    handle_backend_msg(
+                    if handle_backend_msg(
                         msg,
                         &mut state,
                         &mut client,
@@ -289,7 +306,9 @@ pub async fn run_tui(
                         &initial_channel,
                         &cfg_path,
                         &mut cfg,
-                    );
+                    ) {
+                        full_repaint = true;
+                    }
                 }
             }
             maybe_ev = events.next() => {
@@ -305,6 +324,9 @@ pub async fn run_tui(
                     }
                     Some(Ok(Event::Resize(w, h))) => {
                         state.update_terminal_size(w, h);
+                    }
+                    Some(Ok(Event::FocusGained)) => {
+                        full_repaint = true;
                     }
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
@@ -341,7 +363,7 @@ fn handle_backend_msg(
     initial_channel: &Option<String>,
     cfg_path: &PathBuf,
     cfg: &mut CliConfig,
-) {
+) -> bool {
     match msg {
         BackendMsg::AuthRequired(reason) => {
             state.connection = ConnectionState::Disconnected;
@@ -556,8 +578,10 @@ fn handle_backend_msg(
                 session.finish(ok, detail);
             }
         }
+        BackendMsg::OpenerStarted => return true,
     }
     let _ = (cfg_path, cfg);
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2572,7 +2596,33 @@ fn spawn_resolve_prompt(
 }
 
 fn opener_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    command
+}
+
+fn spawn_opener(program: &str, path: &std::path::Path) -> std::io::Result<()> {
+    let mut child = opener_command(program).arg(path).spawn()?;
+    let _ = std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn spawn_open_attachment(
@@ -2599,8 +2649,15 @@ fn spawn_open_attachment(
                 let opener = "open";
                 #[cfg(not(target_os = "macos"))]
                 let opener = "xdg-open";
-                let _ = opener_command(opener).arg(&path).spawn();
-                let _ = tx.send(BackendMsg::Toast(format!("Opened {safe_name}"), false));
+                match spawn_opener(opener, &path) {
+                    Ok(()) => {
+                        let _ = tx.send(BackendMsg::OpenerStarted);
+                        let _ = tx.send(BackendMsg::Toast(format!("Opened {safe_name}"), false));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(BackendMsg::Toast(format!("Open failed: {err}"), true));
+                    }
+                }
             }
             Err(err) => {
                 let _ = tx.send(BackendMsg::Toast(format!("Download failed: {err}"), true));
@@ -3487,9 +3544,9 @@ mod tests {
                 .as_nanos()
         ));
         let script = concat!(
-            "fd0=$(readlink /proc/self/fd/0); ",
-            "fd1=$(readlink /proc/self/fd/1); ",
-            "fd2=$(readlink /proc/self/fd/2); ",
+            "fd0=$(readlink /proc/$$/fd/0); ",
+            "fd1=$(readlink /proc/$$/fd/1); ",
+            "fd2=$(readlink /proc/$$/fd/2); ",
             "printf '%s\\n%s\\n%s\\n' \"$fd0\" \"$fd1\" \"$fd2\" > \"$1\"; ",
             "exec sleep 30",
         );
