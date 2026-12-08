@@ -913,6 +913,7 @@ struct MessageRowView: View {
                 ? AltingTheme.accent.opacity(0.06)
                 : (effectiveHover ? Color.primary.opacity(0.022) : Color.clear)
         )
+        .contentShape(Rectangle())
         .overlay(alignment: .leading) {
             if isSelected {
                 Rectangle()
