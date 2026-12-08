@@ -1112,6 +1112,12 @@ public final class WorkspaceStore: Identifiable {
             }
         }
 
+        func onResyncDirectory() {
+            Task { @MainActor [weak store] in
+                await store?.refreshAll()
+            }
+        }
+
         func onMessageUpserted(message: FfiMessage) {
             Task { @MainActor [weak store] in
                 store?.handleMessageUpserted(message)

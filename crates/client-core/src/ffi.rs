@@ -821,6 +821,7 @@ impl From<SearchHit> for FfiSearchHit {
 #[uniffi::export(with_foreign)]
 pub trait FfiSessionListener: Send + Sync {
     fn on_connection_status(&self, status: FfiConnectionStatus);
+    fn on_resync_directory(&self);
     fn on_message_upserted(&self, message: FfiMessage);
     fn on_message_deleted(&self, channel_id: String, message_id: String);
     fn on_channel_created_or_updated(&self, channel: FfiChannel);
@@ -1612,11 +1613,18 @@ async fn run_ws_sync_loop(
                     }
                     frame_res = ws.next_frame() => {
                         match frame_res {
-                            Ok(Some(ServerFrame::Welcome { .. }))
-                            | Ok(Some(ServerFrame::CaughtUp { .. })) => {
+                            Ok(Some(ServerFrame::Welcome { .. })) => {
                                 notify_listener(&listener, |l| {
                                     l.on_connection_status(FfiConnectionStatus::Connected)
-                                }).await;
+                                })
+                                .await;
+                                notify_listener(&listener, |l| l.on_resync_directory()).await;
+                            }
+                            Ok(Some(ServerFrame::CaughtUp { .. })) => {
+                                notify_listener(&listener, |l| {
+                                    l.on_connection_status(FfiConnectionStatus::Connected)
+                                })
+                                .await;
                             }
                             Ok(Some(ServerFrame::Event { event })) => {
                                 let _ = cache.set_last_seq(event.seq).await;
