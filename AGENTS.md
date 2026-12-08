@@ -2,6 +2,8 @@
 
 **Alting** is an agent-first, human-friendly team chat built in Rust (`alting-protocol`, `alting-mcp`, `alting-server`, `alting-core`, `alting` CLI) with native SwiftUI clients for macOS (`AltingMac`) and iOS/iPadOS (`AltingIOS`), both via `UniFFI` + `AltingKit`.
 
+No code comments. `cargo run -p xtask -- check-comments` enforces it.
+
 ## Environment Paths (macOS)
 
 - **Rust toolchain**: `$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin/{cargo,rustc,rustdoc}` (or `cargo` on your `PATH`)

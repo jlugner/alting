@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod comments;
 mod ios;
 
 const DEVELOPER_DIR: &str = "/Applications/Xcode.app/Contents/Developer";
@@ -524,9 +525,17 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let root = workspace_root();
 
+    if args.first().map(String::as_str) == Some("check-comments") {
+        if args.len() != 1 {
+            eprintln!("Usage: cargo run -p xtask -- check-comments");
+            return ExitCode::from(2);
+        }
+        return comments::run(&root);
+    }
+
     let Some(subcommand) = args.first().map(|s| s.as_str()) else {
         eprintln!(
-            "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app> [--release] [--disable-sandbox] [--ios] [--device]"
+            "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app|check-comments> [--release] [--disable-sandbox] [--ios] [--device]"
         );
         return ExitCode::from(2);
     };
@@ -536,7 +545,7 @@ fn main() -> ExitCode {
         Err(err) => {
             eprintln!("xtask error: {err}");
             eprintln!(
-                "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app> [--release] [--disable-sandbox] [--ios] [--device]"
+                "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app|check-comments> [--release] [--disable-sandbox] [--ios] [--device]"
             );
             return ExitCode::from(2);
         }
@@ -549,7 +558,7 @@ fn main() -> ExitCode {
         "build-ios-app" => ios::build_ios_app(&root, opts.release, opts.device),
         _ => {
             eprintln!(
-                "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app> [--release] [--disable-sandbox] [--ios] [--device]"
+                "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app|check-comments> [--release] [--disable-sandbox] [--ios] [--device]"
             );
             return ExitCode::from(2);
         }

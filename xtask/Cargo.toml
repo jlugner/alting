@@ -3,3 +3,6 @@ name = "xtask"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+ra-ap-rustc_lexer = "0.90"
