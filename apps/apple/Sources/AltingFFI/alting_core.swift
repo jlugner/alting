@@ -745,6 +745,8 @@ public protocol FfiSessionListener : AnyObject {
     
     func onConnectionStatus(status: FfiConnectionStatus) 
     
+    func onResyncDirectory() 
+    
     func onMessageUpserted(message: FfiMessage) 
     
     func onMessageDeleted(channelId: String, messageId: String) 
@@ -810,6 +812,12 @@ open class FfiSessionListenerImpl:
 open func onConnectionStatus(status: FfiConnectionStatus) {try! rustCall() {
     uniffi_alting_core_fn_method_ffisessionlistener_on_connection_status(self.uniffiClonePointer(),
         FfiConverterTypeFfiConnectionStatus.lower(status),$0
+    )
+}
+}
+    
+open func onResyncDirectory() {try! rustCall() {
+    uniffi_alting_core_fn_method_ffisessionlistener_on_resync_directory(self.uniffiClonePointer(),$0
     )
 }
 }
@@ -885,6 +893,28 @@ fileprivate struct UniffiCallbackInterfaceFfiSessionListener {
                 }
                 return uniffiObj.onConnectionStatus(
                      status: try FfiConverterTypeFfiConnectionStatus.lift(status)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onResyncDirectory: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeFfiSessionListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onResyncDirectory(
                 )
             }
 
@@ -4552,19 +4582,22 @@ private var initializationResult: InitializationResult = {
     if (uniffi_alting_core_checksum_method_ffisessionlistener_on_connection_status() != 20684) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_alting_core_checksum_method_ffisessionlistener_on_message_upserted() != 22385) {
+    if (uniffi_alting_core_checksum_method_ffisessionlistener_on_resync_directory() != 17431) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_alting_core_checksum_method_ffisessionlistener_on_message_deleted() != 15008) {
+    if (uniffi_alting_core_checksum_method_ffisessionlistener_on_message_upserted() != 3215) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_alting_core_checksum_method_ffisessionlistener_on_channel_created_or_updated() != 61234) {
+    if (uniffi_alting_core_checksum_method_ffisessionlistener_on_message_deleted() != 14774) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_alting_core_checksum_method_ffisessionlistener_on_activity() != 54612) {
+    if (uniffi_alting_core_checksum_method_ffisessionlistener_on_channel_created_or_updated() != 61239) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_alting_core_checksum_method_ffisessionlistener_on_prompt_resolved() != 54622) {
+    if (uniffi_alting_core_checksum_method_ffisessionlistener_on_activity() != 25522) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_alting_core_checksum_method_ffisessionlistener_on_prompt_resolved() != 43521) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_alting_core_checksum_method_ffiworkspacesession_add_reaction() != 11955) {

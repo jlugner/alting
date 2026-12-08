@@ -27,6 +27,7 @@ async fn spawn_test_server() -> (String, TempDir) {
 #[derive(Default)]
 struct RecordedEvents {
     statuses: Vec<FfiConnectionStatus>,
+    resync_directory: u32,
     upserted_messages: Vec<FfiMessage>,
     deleted_messages: Vec<(String, String)>,
     channels: Vec<FfiChannel>,
@@ -67,6 +68,11 @@ impl TestListener {
 impl FfiSessionListener for TestListener {
     fn on_connection_status(&self, status: FfiConnectionStatus) {
         self.events.lock().unwrap().statuses.push(status);
+        self.notify.notify_waiters();
+    }
+
+    fn on_resync_directory(&self) {
+        self.events.lock().unwrap().resync_directory += 1;
         self.notify.notify_waiters();
     }
 
@@ -136,7 +142,9 @@ async fn ffi_bootstrap_connect_and_receive_message_upserted() {
         .unwrap();
 
     listener
-        .wait_for(|e| e.statuses.contains(&FfiConnectionStatus::Connected))
+        .wait_for(|e| {
+            e.statuses.contains(&FfiConnectionStatus::Connected) && e.resync_directory >= 1
+        })
         .await;
 
     let me = session.me().await.unwrap();
