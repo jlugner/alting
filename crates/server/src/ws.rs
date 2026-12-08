@@ -26,6 +26,14 @@ async fn send_frame(
     sender.send(Message::Text(text.into())).await.map_err(|_| ())
 }
 
+async fn subscribe_then_head_seq(
+    state: &AppState,
+) -> Result<(tokio::sync::broadcast::Receiver<HubItem>, i64), AppError> {
+    let rx = state.hub.subscribe();
+    let head_seq = current_head_seq(&state.pool).await?;
+    Ok((rx, head_seq))
+}
+
 async fn handle_socket(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
 
@@ -68,11 +76,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     };
 
-    // Subscribe BEFORE querying missed events so nothing is lost between DB snapshot and live stream.
-    let mut rx = state.hub.subscribe();
-
-    let head_seq = match current_head_seq(&state.pool).await {
-        Ok(seq) => seq,
+    let (mut rx, head_seq) = match subscribe_then_head_seq(&state).await {
+        Ok(pair) => pair,
         Err(err) => {
             tracing::error!(error = %err, "failed to read head_seq");
             return;

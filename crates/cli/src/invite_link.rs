@@ -6,7 +6,6 @@ pub struct ParsedInviteLink {
     pub invite_code: String,
 }
 
-/// Format a shareable invite URL from a server base URL and invite code.
 pub fn format_invite_link(server_url: &str, invite_code: &str) -> String {
     format!(
         "{}/join/{}",
@@ -30,7 +29,6 @@ pub fn parse_invite_link(raw: &str) -> Option<ParsedInviteLink> {
         "http" | "https" => {
             let origin = origin_string(&url)?;
 
-            // Check `/join/<CODE>` path first.
             let segments: Vec<&str> = url
                 .path_segments()
                 .map(|s| s.filter(|seg| !seg.is_empty()).collect())
@@ -45,7 +43,6 @@ pub fn parse_invite_link(raw: &str) -> Option<ParsedInviteLink> {
                 }
             }
 
-            // Fallback: query param `?invite=<CODE>` or `?code=<CODE>`.
             for (k, v) in url.query_pairs() {
                 if (k == "invite" || k == "code") && !v.trim().is_empty() {
                     return Some(ParsedInviteLink {

@@ -673,8 +673,6 @@ public final class WorkspaceStore: Identifiable {
         connectionStatus = .disconnected
     }
 
-    // MARK: - Private helpers
-
     private func requireSession() throws -> FfiWorkspaceSession {
         guard let session else {
             throw WorkspaceError.notConnected
@@ -989,8 +987,6 @@ public final class WorkspaceStore: Identifiable {
             )
         }
     }
-
-    // MARK: - Listener event handlers
 
     fileprivate func handleConnectionStatus(_ status: FfiConnectionStatus) {
         connectionStatus = status

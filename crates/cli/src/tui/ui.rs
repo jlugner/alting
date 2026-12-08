@@ -17,7 +17,6 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-// Minimalist ANSI-adaptive palette (Color::Reset canvas inherits Omarchy/Ghostty transparency & theme).
 const FG_PRIMARY: Color = Color::Reset;
 const FG_MUTED: Color = Color::DarkGray;
 const ACCENT: Color = Color::Cyan;
@@ -31,7 +30,6 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
     state.update_terminal_size(area.width, area.height);
 
-    // Reserve 1 line at bottom for subtle keybind / toast footer
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(5), Constraint::Length(1)])
@@ -84,7 +82,6 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
         state.inspector_rect = Rect::default();
     }
 
-    // Compact overlay sidebar (narrow Hyprland tiling split)
     if state.is_compact && state.sidebar_visible {
         let w = 26.min(main_area.width.saturating_sub(4));
         let overlay = Rect::new(main_area.x, main_area.y, w, main_area.height);
@@ -98,7 +95,6 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
         draw_sidebar(frame, state, content);
     }
 
-    // Compact overlay inspector
     if inspector_overlay {
         let w = 42.min(main_area.width.saturating_sub(4));
         let overlay = Rect::new(
@@ -119,7 +115,6 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
 
     draw_footer(frame, state, footer_area);
 
-    // Modals always render on top
     if let Some(modal) = state.modal.clone() {
         draw_modal(frame, state, &modal, area);
     }
@@ -144,13 +139,12 @@ fn draw_sidebar(frame: &mut Frame, state: &AppState, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2), // Workspace header
-            Constraint::Min(3),    // Channels + Direct
-            Constraint::Length(1), // Profile handle
+            Constraint::Length(2),
+            Constraint::Min(3),
+            Constraint::Length(1),
         ])
         .split(area);
 
-    // Workspace header
     let dot_color = match state.connection {
         ConnectionState::Connected => OK_COLOR,
         ConnectionState::Connecting | ConnectionState::Reconnecting => WARN_COLOR,
@@ -176,7 +170,6 @@ fn draw_sidebar(frame: &mut Frame, state: &AppState, area: Rect) {
     ]);
     frame.render_widget(Paragraph::new(vec![header_line, Line::from("")]), chunks[0]);
 
-    // Flat Channels + Direct list
     let entries = state.sidebar_entries();
     let is_focused = state.focus == FocusPane::Sidebar;
     let mut lines: Vec<Line> = Vec::new();
@@ -280,7 +273,6 @@ fn draw_sidebar(frame: &mut Frame, state: &AppState, area: Rect) {
 
     frame.render_widget(Paragraph::new(lines), chunks[1]);
 
-    // Quiet bottom handle
     let (me_text, me_color) = state
         .me
         .as_ref()
@@ -304,9 +296,9 @@ fn draw_center(frame: &mut Frame, state: &mut AppState, area: Rect) {
     .height;
 
     let mut constraints = vec![
-        Constraint::Length(1), // Header
-        Constraint::Length(1), // Hairline
-        Constraint::Min(4),    // Timeline
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(4),
     ];
     if has_activity {
         constraints.push(Constraint::Length(1));
@@ -372,7 +364,6 @@ fn draw_center(frame: &mut Frame, state: &mut AppState, area: Rect) {
         composer_area,
     );
 
-    // Floating @mention autocomplete popup above composer
     if state.focus == FocusPane::Composer {
         if let Some((_, _, query)) = state.composer.active_mention() {
             let candidates = state.mention_candidates(&query);
@@ -1437,7 +1428,6 @@ fn draw_modal(frame: &mut Frame, state: &AppState, modal: &Modal, area: Rect) {
             frame.render_widget(Paragraph::new(tabs), sections[section]);
             section += 1;
 
-            // Fields — keep values cleanly clipped to single line with tail visible when active
             let value_max = sections[section].width.saturating_sub(14) as usize;
             let fit_val = |val: &str, active: bool| -> String {
                 let chars: Vec<char> = val.chars().collect();
@@ -2304,7 +2294,6 @@ fn style_inline_markdown(text: &str) -> Vec<Span<'static>> {
     };
 
     while i < chars.len() {
-        // Inline code: `...`
         if chars[i] == '`' {
             if let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '`') {
                 flush_buf(&mut buf, &mut spans);
@@ -2314,7 +2303,6 @@ fn style_inline_markdown(text: &str) -> Vec<Span<'static>> {
                 continue;
             }
         }
-        // Bold: **...**
         if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
             if let Some(end) = (i + 2..chars.len().saturating_sub(1))
                 .find(|&j| chars[j] == '*' && chars[j + 1] == '*')
@@ -2329,7 +2317,6 @@ fn style_inline_markdown(text: &str) -> Vec<Span<'static>> {
                 continue;
             }
         }
-        // @mention highlight
         if chars[i] == '@'
             && (i == 0 || !chars[i - 1].is_alphanumeric())
             && i + 1 < chars.len()

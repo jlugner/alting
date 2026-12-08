@@ -88,7 +88,6 @@ pub struct DirectorySnapshot {
 #[derive(Debug, Clone, Default)]
 pub struct ComposerState {
     pub text: String,
-    /// Cursor position in Unicode scalar values (`char` index).
     pub cursor: usize,
     pub mention_index: usize,
     pub dismissed_mention: Option<String>,
@@ -182,7 +181,6 @@ impl ComposerState {
         !prefix.contains('\n')
     }
 
-    /// Detects an active `@query` mention token ending at the cursor.
     pub fn active_mention(&self) -> Option<(usize, usize, String)> {
         let byte_end = self.byte_index();
         let before = &self.text[..byte_end];
@@ -379,8 +377,6 @@ impl LoginModal {
         }
     }
 
-    /// If an invite link (e.g. `https://host/join/CODE`) was pasted into the server field,
-    /// automatically split it into `url` + `invite_code` and switch to `AuthMode::Register`.
     pub fn apply_invite_link_if_present(&mut self) -> bool {
         if let Some(parsed) = crate::invite_link::parse_invite_link(&self.url) {
             self.url = parsed.server_url;
@@ -816,7 +812,6 @@ pub struct AppState {
     pub editing_message_id: Option<MessageId>,
     pub pending_delete_id: Option<MessageId>,
 
-    /// Keyed by channel_id (or principal_id) -> (status_text, updated_at)
     pub activities: HashMap<String, (String, Instant)>,
     pub status_toast: Option<(String, bool, Instant)>,
     pub modal: Option<Modal>,
@@ -824,7 +819,6 @@ pub struct AppState {
     pub update: Option<crate::self_update::UpdateSession>,
     pub available_update: Option<String>,
 
-    /// Layout rects recorded during render for mouse hit testing.
     pub sidebar_rect: ratatui::layout::Rect,
     pub timeline_rect: ratatui::layout::Rect,
     pub inspector_rect: ratatui::layout::Rect,
@@ -1604,7 +1598,6 @@ pub fn format_timestamp_hm(millis: i64) -> String {
         return "--:--".to_string();
     }
     let secs = millis / 1000;
-    // Compute local HH:MM using POSIX libc localtime_r via minimal offset or UTC fallback.
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -1658,8 +1651,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 #[cfg(unix)]
 fn local_utc_offset_secs() -> i64 {
-    // Query local timezone offset cleanly via std/env fallback without unsafe libc bindings.
-    // On macOS/Linux, `date +%z` is cached once per process so timestamps match the user's clock.
     use std::sync::OnceLock;
     static OFFSET: OnceLock<i64> = OnceLock::new();
     *OFFSET.get_or_init(|| {

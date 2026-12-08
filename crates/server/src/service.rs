@@ -1551,7 +1551,6 @@ pub async fn svc_resolve_prompt(
     .execute(&mut *tx)
     .await?;
 
-    // Update the InteractivePrompt block on the host message
     let updated_block = MessageBlock::InteractivePrompt {
         prompt_id: existing.id.clone(),
         question: existing.question.clone(),

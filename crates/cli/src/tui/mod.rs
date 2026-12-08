@@ -721,7 +721,6 @@ fn handle_key_event(
     cfg_path: &PathBuf,
     cfg: &mut CliConfig,
 ) {
-    // Global hard quit
     if key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q'))
     {
@@ -729,13 +728,11 @@ fn handle_key_event(
         return;
     }
 
-    // Active modal intercepts input first
     if state.modal.is_some() {
         handle_modal_key(key, state, client, tx, cfg_path, cfg);
         return;
     }
 
-    // Global shortcuts
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
         state.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal::default()));
         return;
@@ -1230,7 +1227,6 @@ fn handle_selected_message_action(
             );
         }
         KeyCode::Char('a') => {
-            // Open InteractivePrompt resolver if the selected message has an unresolved prompt
             for block in &selected.blocks {
                 if let MessageBlock::InteractivePrompt {
                     prompt_id,
@@ -1824,7 +1820,6 @@ fn handle_mouse_event(
         }
         MouseEventKind::Down(MouseButton::Left) => {
             if rect_contains(state.sidebar_rect, col, row) {
-                // Click in sidebar list (rows start after 2-row header)
                 let rel_y = row.saturating_sub(state.sidebar_rect.y + 2) as usize;
                 if let Some(entry_idx) = map_sidebar_row_to_entry(state, rel_y) {
                     state.sidebar_index = entry_idx;
@@ -2023,8 +2018,6 @@ fn pick_initial_channel(channels: &[ChannelView], preferred: Option<&str>) -> Op
         .or_else(|| channels.iter().find(|c| !c.is_archived))
         .map(|c| c.id.clone())
 }
-
-// MARK: - Background Tasks
 
 fn spawn_bootstrap(client: AltingClient, tx: mpsc::UnboundedSender<BackendMsg>) {
     tokio::spawn(async move {
@@ -2910,14 +2903,12 @@ mod tests {
         assert!(wide.contains("Render cleanly in Ghostty"));
         assert!(state.sidebar_visible && !state.is_compact);
 
-        // Shrink below 76 columns -> sidebar auto-collapses for narrow Hyprland tile!
         let mut narrow_term = Terminal::new(TestBackend::new(66, 24)).unwrap();
         narrow_term.draw(|f| ui::draw(f, &mut state)).unwrap();
         let narrow = buffer_text(&narrow_term);
         assert!(state.is_compact && !state.sidebar_visible);
         assert!(narrow.contains("[☰] # general"));
 
-        // Widen back >= 82 -> sidebar auto-restores!
         term.draw(|f| ui::draw(f, &mut state)).unwrap();
         assert!(!state.is_compact && state.sidebar_visible);
     }

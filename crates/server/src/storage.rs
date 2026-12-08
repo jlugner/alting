@@ -467,7 +467,6 @@ fn utc_timestamps_now() -> (String, String) {
     (date_stamp, amz_date)
 }
 
-/// Howard Hinnant's civil-from-days algorithm: converts days since 1970-01-01 to UTC (year, month, day).
 fn civil_from_days(days_since_unix_epoch: i64) -> (i64, u32, u32) {
     let z = days_since_unix_epoch + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
