@@ -15,12 +15,15 @@ paths=(
   .cursor
 )
 
-# Match cargo (or cargo run/build/test/check) invocations that pass --offline.
-# Allow mentioning the flag in this script and in prose that forbids it.
-pattern='cargo([ \t]+[a-z0-9_-]+)*[ \t]+[^\n]*--offline'
+# Command-shaped lines only: `cargo` … `--offline` as a CLI flag.
+# Skip the rule table / ban prose that names the forbidden flag.
+pattern='(^|[[:space:]`])cargo([ \t]+[a-z0-9_-]+)*[ \t]+[^
+]*--offline'
 
 hits="$(
-  rg -n --glob '!scripts/check-no-cargo-offline.sh' -e "$pattern" "${paths[@]}" 2>/dev/null || true
+  rg -n --glob '!scripts/check-no-cargo-offline.sh' -e "$pattern" "${paths[@]}" 2>/dev/null \
+    | rg -v 'check-no-cargo-offline|Prefer .* over|ban cargo|do not recommend|instead of --offline' \
+    || true
 )"
 
 if [[ -n "$hits" ]]; then
