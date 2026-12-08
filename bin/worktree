@@ -1,0 +1,250 @@
+#!/bin/sh
+set -eu
+
+usage() {
+  cat <<'EOF'
+bin/worktree create <branch>
+bin/worktree list
+bin/worktree remove <branch>
+
+create adds a git worktree at <main-worktree>/.worktrees/<branch> and prints that absolute path. A branch named feature/foo maps to .worktrees/feature/foo. The main worktree is the first entry from git worktree list --porcelain, so create is safe to run from a linked worktree.
+
+create is idempotent. If that branch already has a worktree, create prints that path and does not add another.
+
+Each worktree gets its own target directory at <worktree>/target. Cargo locks one target directory at a time, so a shared target directory makes parallel cargo commands take the same lock and mix artifacts. create writes that absolute path into <worktree>/.cargo/config.toml. Cargo uses the config when CARGO_TARGET_DIR is unset. A shell-wide CARGO_TARGET_DIR overrides .cargo/config.toml and would point every worktree at one directory. Source <worktree>/.worktree-env before cargo or alting-server when CARGO_TARGET_DIR is already set, because Cargo prefers that variable over .cargo/config.toml.
+
+create also writes <worktree>/.worktree-env for a POSIX shell to source. The file exports CARGO_TARGET_DIR, ALTING_BIND, ALTING_URL, ALTING_DB, ALTING_UPLOADS_DIR, ALTING_RELEASES_DIR, ALTING_CONFIG, and ALTING_AUTOMATION_PORT. Run printf '%s' on the branch name and pipe it to cksum. The server port is 20000 plus the remainder when the first field of that cksum is divided by 10000, so the port is in 20000-29999. The UI automation port is 30000 plus that same remainder, so the port is in 30000-39999. The defaults 127.0.0.1:8080 and automation port 18088 would collide. A relative alting.db is already per directory. The env file makes the database, uploads, releases, CLI config, and ports absolute and per worktree.
+
+list prints <branch> <absolute-path> for worktrees under .worktrees/, one per line, sorted by branch. list prints no header.
+
+remove deletes the worktree directory and leaves the git branch in place. remove refuses to remove the main worktree. A dirty worktree fails with git's own error. remove exits 0 when the branch has no worktree.
+EOF
+}
+
+load_repo() {
+  if ! LIST=$(git worktree list --porcelain 2>/dev/null); then
+    echo "bin/worktree: not inside a git repository" >&2
+    exit 1
+  fi
+  MAIN=$(printf '%s\n' "$LIST" | awk '/^worktree / { print substr($0, 10); exit }')
+  if [ -z "$MAIN" ]; then
+    echo "bin/worktree: could not find the main worktree" >&2
+    exit 1
+  fi
+  cd "$MAIN" || exit 1
+}
+
+valid_branch() {
+  b=$1
+  if [ -z "$b" ]; then
+    return 1
+  fi
+  case $b in
+    -*|/*|*[[:space:]]*) return 1 ;;
+  esac
+  rest=$b
+  while [ -n "$rest" ]; do
+    seg=${rest%%/*}
+    if [ "$seg" = ".." ]; then
+      return 1
+    fi
+    if [ "$rest" = "$seg" ]; then
+      break
+    fi
+    rest=${rest#*/}
+  done
+  return 0
+}
+
+worktree_for_branch() {
+  want="refs/heads/$1"
+  git worktree list --porcelain | awk -v want="$want" '
+    /^worktree / { path = substr($0, 10) }
+    /^branch / {
+      ref = substr($0, 8)
+      if (ref == want) { print path; exit }
+    }
+  '
+}
+
+sq() {
+  old=$1
+  out=""
+  while [ -n "$old" ]; do
+    rest=${old#*\'}
+    if [ "$rest" = "$old" ]; then
+      out="$out$old"
+      break
+    fi
+    chunk=${old%%\'*}
+    out="$out$chunk'\\''"
+    old=$rest
+  done
+  printf "'%s'" "$out"
+}
+
+write_env() {
+  wt=$1
+  branch=$2
+  sum=$(printf '%s' "$branch" | cksum | awk '{ print $1 }')
+  server_port=$((20000 + sum % 10000))
+  ui_port=$((30000 + sum % 10000))
+  target_q=$(sq "$wt/target")
+  bind_q=$(sq "127.0.0.1:$server_port")
+  url_q=$(sq "http://127.0.0.1:$server_port")
+  db_q=$(sq "$wt/alting.db")
+  uploads_q=$(sq "$wt/uploads")
+  releases_q=$(sq "$wt/releases")
+  config_q=$(sq "$wt/.alting/config.toml")
+  port_q=$(sq "$ui_port")
+  cat > "$wt/.worktree-env" <<EOF
+CARGO_TARGET_DIR=$target_q
+export CARGO_TARGET_DIR
+ALTING_BIND=$bind_q
+export ALTING_BIND
+ALTING_URL=$url_q
+export ALTING_URL
+ALTING_DB=$db_q
+export ALTING_DB
+ALTING_UPLOADS_DIR=$uploads_q
+export ALTING_UPLOADS_DIR
+ALTING_RELEASES_DIR=$releases_q
+export ALTING_RELEASES_DIR
+ALTING_CONFIG=$config_q
+export ALTING_CONFIG
+ALTING_AUTOMATION_PORT=$port_q
+export ALTING_AUTOMATION_PORT
+EOF
+  mkdir -p "$wt/.cargo"
+  target_toml=$(printf '%s' "$wt/target" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  cat > "$wt/.cargo/config.toml" <<EOF
+[build]
+target-dir = "$target_toml"
+EOF
+}
+
+prune_empty_parents() {
+  dir=$1
+  root=$MAIN/.worktrees
+  while [ "$dir" != "$root" ] && [ "$dir" != "/" ] && [ -n "$dir" ]; do
+    if ! rmdir "$dir" 2>/dev/null; then
+      break
+    fi
+    dir=$(dirname "$dir")
+  done
+}
+
+cmd_create() {
+  branch=$1
+  if ! valid_branch "$branch"; then
+    echo "bin/worktree: invalid branch name" >&2
+    exit 1
+  fi
+  load_repo
+  existing=$(worktree_for_branch "$branch")
+  if [ -n "$existing" ]; then
+    write_env "$existing" "$branch"
+    printf '%s\n' "$existing"
+    return 0
+  fi
+  path=$MAIN/.worktrees/$branch
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    echo "bin/worktree: $path exists and is not a worktree for $branch" >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$path")"
+  if git -C "$MAIN" show-ref --verify --quiet "refs/heads/$branch"; then
+    git -C "$MAIN" worktree add "$path" "$branch" >&2
+  else
+    git -C "$MAIN" worktree add -b "$branch" "$path" HEAD >&2
+  fi
+  write_env "$path" "$branch"
+  printf '%s\n' "$path"
+}
+
+cmd_list() {
+  load_repo
+  printf '%s\n' "$LIST" | awk -v prefix="$MAIN/.worktrees/" '
+    function emit() {
+      if (path != "" && index(path, prefix) == 1 && branch != "") {
+        b = branch
+        sub(/^refs\/heads\//, "", b)
+        print b " " path
+      }
+    }
+    /^worktree / {
+      emit()
+      path = substr($0, 10)
+      branch = ""
+    }
+    /^branch / { branch = substr($0, 8) }
+    END { emit() }
+  ' | LC_ALL=C sort
+}
+
+cmd_remove() {
+  branch=$1
+  if ! valid_branch "$branch"; then
+    echo "bin/worktree: invalid branch name" >&2
+    exit 1
+  fi
+  load_repo
+  existing=$(worktree_for_branch "$branch")
+  if [ -z "$existing" ]; then
+    return 0
+  fi
+  if [ "$existing" = "$MAIN" ]; then
+    echo "bin/worktree: refusing to remove the main worktree" >&2
+    exit 1
+  fi
+  rm -f "$existing/.worktree-env" "$existing/.cargo/config.toml"
+  rmdir "$existing/.cargo" 2>/dev/null || true
+  git -C "$MAIN" worktree remove "$existing"
+  case $existing in
+    "$MAIN/.worktrees/"*)
+      prune_empty_parents "$(dirname "$existing")"
+      ;;
+  esac
+}
+
+if [ $# -eq 0 ]; then
+  usage
+  exit 0
+fi
+
+cmd=$1
+shift
+case $cmd in
+  help)
+    if [ $# -ne 0 ]; then
+      usage >&2
+      exit 2
+    fi
+    usage
+    ;;
+  create)
+    if [ $# -ne 1 ]; then
+      usage >&2
+      exit 2
+    fi
+    cmd_create "$1"
+    ;;
+  list)
+    if [ $# -ne 0 ]; then
+      usage >&2
+      exit 2
+    fi
+    cmd_list
+    ;;
+  remove)
+    if [ $# -ne 1 ]; then
+      usage >&2
+      exit 2
+    fi
+    cmd_remove "$1"
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
