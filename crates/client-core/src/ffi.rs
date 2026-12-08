@@ -999,7 +999,6 @@ impl FfiClientEngine {
             Ok(Arc::new(FfiWorkspaceSession {
                 rt,
                 client,
-                cache,
                 shutdown_tx,
             }))
         })
@@ -1011,8 +1010,6 @@ impl FfiClientEngine {
 pub struct FfiWorkspaceSession {
     rt: Arc<OwnedRuntime>,
     client: AltingClient,
-    #[allow(dead_code)]
-    cache: LocalCache,
     shutdown_tx: watch::Sender<bool>,
 }
 
