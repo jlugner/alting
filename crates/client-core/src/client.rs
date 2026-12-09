@@ -11,7 +11,8 @@ use alting_protocol::{
     UpdateAgentRequest, UpdateMessageRequest, UpdateProfileRequest, WaitEventsQuery,
     WaitEventsResponse,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -591,34 +592,61 @@ impl AltingClient {
 }
 
 pub struct WsConnection {
-    stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    stream: WsStream,
+}
+
+type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub struct WsSender {
+    sink: SplitSink<WsStream, WsMessage>,
+}
+
+pub struct WsReceiver {
+    stream: SplitStream<WsStream>,
+}
+
+async fn read_server_frame<S>(stream: &mut S) -> Result<Option<ServerFrame>, ClientError>
+where
+    S: Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    while let Some(msg) = stream.next().await {
+        match msg? {
+            WsMessage::Text(text) => {
+                let frame: ServerFrame = serde_json::from_str(&text)?;
+                match alting_protocol::accepted_server_frame(frame) {
+                    None => {
+                        tracing::debug!("skipping unknown server frame");
+                        continue;
+                    }
+                    Some(frame) => return Ok(Some(frame)),
+                }
+            }
+            WsMessage::Close(_) => return Ok(None),
+            WsMessage::Ping(_)
+            | WsMessage::Pong(_)
+            | WsMessage::Binary(_)
+            | WsMessage::Frame(_) => {}
+        }
+    }
+    Ok(None)
+}
+
+async fn write_client_frame<S>(sink: &mut S, frame: &ClientFrame) -> Result<(), ClientError>
+where
+    S: Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let text = serde_json::to_string(frame)?;
+    sink.send(WsMessage::Text(text.into())).await?;
+    Ok(())
 }
 
 impl WsConnection {
     pub async fn next_frame(&mut self) -> Result<Option<ServerFrame>, ClientError> {
-        while let Some(msg) = self.stream.next().await {
-            match msg? {
-                WsMessage::Text(text) => {
-                    let frame: ServerFrame = serde_json::from_str(&text)?;
-                    match alting_protocol::accepted_server_frame(frame) {
-                        None => {
-                            tracing::debug!("skipping unknown server frame");
-                            continue;
-                        }
-                        Some(frame) => return Ok(Some(frame)),
-                    }
-                }
-                WsMessage::Close(_) => return Ok(None),
-                WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Binary(_) | WsMessage::Frame(_) => {}
-            }
-        }
-        Ok(None)
+        read_server_frame(&mut self.stream).await
     }
 
     pub async fn send_frame(&mut self, frame: &ClientFrame) -> Result<(), ClientError> {
-        let text = serde_json::to_string(frame)?;
-        self.stream.send(WsMessage::Text(text.into())).await?;
-        Ok(())
+        write_client_frame(&mut self.stream, frame).await
     }
 
     pub async fn set_activity(
@@ -638,5 +666,27 @@ impl WsConnection {
     pub async fn close(mut self) -> Result<(), ClientError> {
         self.stream.close(None).await?;
         Ok(())
+    }
+
+    pub fn split(self) -> (WsSender, WsReceiver) {
+        let (sink, stream) = self.stream.split();
+        (WsSender { sink }, WsReceiver { stream })
+    }
+}
+
+impl WsSender {
+    pub async fn send_frame(&mut self, frame: &ClientFrame) -> Result<(), ClientError> {
+        write_client_frame(&mut self.sink, frame).await
+    }
+
+    pub async fn close(mut self) -> Result<(), ClientError> {
+        self.sink.close().await?;
+        Ok(())
+    }
+}
+
+impl WsReceiver {
+    pub async fn next_frame(&mut self) -> Result<Option<ServerFrame>, ClientError> {
+        read_server_frame(&mut self.stream).await
     }
 }

@@ -1,15 +1,21 @@
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use alting_core::ffi::{
     FfiAgentInvokePolicy, FfiAgentReadScope, FfiChannel, FfiChannelKind, FfiClientEngine,
     FfiConnectionStatus, FfiMessage, FfiMessageBlock, FfiPromptResolution, FfiSessionListener,
-    FfiUpdateAgentRequest,
+    FfiUpdateAgentRequest, WsTimings,
 };
+use alting_core::AltingClient;
+use alting_protocol::SendMessageRequest;
 use alting_server::db::init_db;
 use alting_server::{build_router, AppState};
 use tempfile::TempDir;
-use tokio::sync::Notify;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Notify};
 
 async fn spawn_test_server() -> (String, TempDir) {
     let dir = TempDir::new().unwrap();
@@ -462,4 +468,195 @@ async fn ffi_listener_receives_channel_the_member_was_invited_to() {
                 .any(|channel| channel.name.as_deref() == Some("ops") && channel.is_member)
         })
         .await;
+}
+
+struct BlackholeProxy {
+    url: String,
+    blackhole_tx: watch::Sender<u64>,
+    accepted: Arc<AtomicUsize>,
+}
+
+impl BlackholeProxy {
+    async fn spawn(upstream_url: &str) -> Self {
+        let upstream: SocketAddr = upstream_url.trim_start_matches("http://").parse().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (blackhole_tx, blackhole_rx) = watch::channel(0u64);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut blackhole = blackhole_rx.clone();
+                blackhole.borrow_and_update();
+                tokio::spawn(proxy_connection(client, upstream, blackhole));
+            }
+        });
+        Self {
+            url,
+            blackhole_tx,
+            accepted,
+        }
+    }
+
+    fn blackhole_open_connections(&self) {
+        self.blackhole_tx.send_modify(|generation| *generation += 1);
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+}
+
+async fn proxy_connection(
+    mut client: TcpStream,
+    upstream: SocketAddr,
+    mut blackhole: watch::Receiver<u64>,
+) {
+    let Ok(mut server) = TcpStream::connect(upstream).await else {
+        return;
+    };
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => return,
+        _ = blackhole.changed() => {}
+    }
+    drop(server);
+    let mut buf = [0u8; 4096];
+    while matches!(client.read(&mut buf).await, Ok(n) if n > 0) {}
+}
+
+fn fast_ws_timings() -> WsTimings {
+    WsTimings {
+        connect_timeout: Duration::from_secs(2),
+        ping_interval: Duration::from_millis(200),
+        idle_timeout: Duration::from_secs(1),
+        send_timeout: Duration::from_millis(500),
+        backoff_base: Duration::from_millis(50),
+    }
+}
+
+fn statuses_since(listener: &TestListener, start: usize) -> Vec<FfiConnectionStatus> {
+    listener.events.lock().unwrap().statuses[start..].to_vec()
+}
+
+fn reconnected(statuses: &[FfiConnectionStatus]) -> bool {
+    statuses
+        .iter()
+        .position(|s| *s == FfiConnectionStatus::Reconnecting)
+        .is_some_and(|i| statuses[i..].contains(&FfiConnectionStatus::Connected))
+}
+
+async fn bootstrap_dev(engine: &FfiClientEngine, base_url: &str) -> String {
+    engine
+        .bootstrap_owner(
+            base_url.to_string(),
+            "dev".to_string(),
+            "password123".to_string(),
+            Some("Dev".to_string()),
+            None,
+        )
+        .await
+        .unwrap()
+        .token
+}
+
+#[tokio::test]
+async fn ffi_ws_reconnects_after_half_open_socket_and_receives_missed_message() {
+    let (base_url, _server_dir) = spawn_test_server().await;
+    let proxy = BlackholeProxy::spawn(&base_url).await;
+    let client_dir = TempDir::new().unwrap();
+    let engine = FfiClientEngine::new(client_dir.path().to_str().unwrap().to_string()).unwrap();
+    let token = bootstrap_dev(&engine, &base_url).await;
+
+    let listener = TestListener::new();
+    let _session = engine
+        .connect_session_with_timings(
+            proxy.url.clone(),
+            token.clone(),
+            listener.clone(),
+            fast_ws_timings(),
+        )
+        .await
+        .unwrap();
+    listener
+        .wait_for(|e| e.statuses.contains(&FfiConnectionStatus::Connected))
+        .await;
+    assert_eq!(proxy.accepted(), 1);
+
+    let start = listener.events.lock().unwrap().statuses.len();
+    proxy.blackhole_open_connections();
+
+    let direct = AltingClient::new(&base_url, Some(token)).unwrap();
+    let sent = direct
+        .send_message(
+            "general",
+            &SendMessageRequest {
+                body: "sent while the socket is half-open".to_string(),
+                thread_root_id: None,
+                client_nonce: None,
+                blocks: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let sent_id = sent.id.to_string();
+
+    listener
+        .wait_for(|e| e.upserted_messages.iter().any(|m| m.id == sent_id))
+        .await;
+    assert!(reconnected(&statuses_since(&listener, start)));
+    assert!(proxy.accepted() >= 2);
+}
+
+#[tokio::test]
+async fn ffi_ws_heartbeat_keeps_idle_connection_open() {
+    let (base_url, _server_dir) = spawn_test_server().await;
+    let client_dir = TempDir::new().unwrap();
+    let engine = FfiClientEngine::new(client_dir.path().to_str().unwrap().to_string()).unwrap();
+    let token = bootstrap_dev(&engine, &base_url).await;
+
+    let listener = TestListener::new();
+    let _session = engine
+        .connect_session_with_timings(base_url, token, listener.clone(), fast_ws_timings())
+        .await
+        .unwrap();
+    listener
+        .wait_for(|e| e.statuses.contains(&FfiConnectionStatus::Connected))
+        .await;
+    let start = listener.events.lock().unwrap().statuses.len();
+
+    tokio::time::sleep(fast_ws_timings().idle_timeout * 3).await;
+
+    assert!(!statuses_since(&listener, start).contains(&FfiConnectionStatus::Reconnecting));
+}
+
+#[tokio::test]
+async fn ffi_ws_reconnect_now_skips_backoff() {
+    let (base_url, _server_dir) = spawn_test_server().await;
+    let proxy = BlackholeProxy::spawn(&base_url).await;
+    let client_dir = TempDir::new().unwrap();
+    let engine = FfiClientEngine::new(client_dir.path().to_str().unwrap().to_string()).unwrap();
+    let token = bootstrap_dev(&engine, &base_url).await;
+
+    let timings = WsTimings {
+        backoff_base: Duration::from_secs(60),
+        ..WsTimings::default()
+    };
+    let listener = TestListener::new();
+    let session = engine
+        .connect_session_with_timings(proxy.url.clone(), token, listener.clone(), timings)
+        .await
+        .unwrap();
+    listener
+        .wait_for(|e| e.statuses.contains(&FfiConnectionStatus::Connected))
+        .await;
+    assert_eq!(proxy.accepted(), 1);
+
+    let start = listener.events.lock().unwrap().statuses.len();
+    session.reconnect_now();
+
+    listener
+        .wait_for(|e| reconnected(&e.statuses[start..]))
+        .await;
+    assert_eq!(proxy.accepted(), 2);
 }
