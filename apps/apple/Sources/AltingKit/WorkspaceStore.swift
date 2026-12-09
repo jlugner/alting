@@ -665,6 +665,10 @@ public final class WorkspaceStore: Identifiable {
         return try await session.searchMessages(query: query, channelId: nil, limit: 50)
     }
 
+    public func reconnectNow() {
+        session?.reconnectNow()
+    }
+
     public func disconnect() {
         connectTask?.cancel()
         connectTask = nil

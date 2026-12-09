@@ -1169,6 +1169,8 @@ public protocol FfiWorkspaceSessionProtocol : AnyObject {
     
     func pinMessage(messageId: String) async throws 
     
+    func reconnectNow() 
+    
     func removeReaction(messageId: String, emoji: String) async throws 
     
     func resolvePrompt(promptId: String, selectedOptions: [String], comment: String?) async throws  -> FfiPromptResolution
@@ -1538,6 +1540,12 @@ open func pinMessage(messageId: String)async throws  {
             liftFunc: { $0 },
             errorHandler: FfiConverterTypeFfiError.lift
         )
+}
+    
+open func reconnectNow() {try! rustCall() {
+    uniffi_alting_core_fn_method_ffiworkspacesession_reconnect_now(self.uniffiClonePointer(),$0
+    )
+}
 }
     
 open func removeReaction(messageId: String, emoji: String)async throws  {
@@ -4652,6 +4660,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_alting_core_checksum_method_ffiworkspacesession_pin_message() != 18420) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_alting_core_checksum_method_ffiworkspacesession_reconnect_now() != 51400) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_alting_core_checksum_method_ffiworkspacesession_remove_reaction() != 19720) {

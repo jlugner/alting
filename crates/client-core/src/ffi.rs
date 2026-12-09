@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use alting_protocol::{
     AgentConfigView, AgentInvokePolicy, AgentReadScope, AttachmentView, BootstrapOwnerRequest,
-    ChannelId, ChannelKind, ChannelView, ChecklistItem, ChecklistStatus, CreateAgentRequest,
-    CreateAgentResponse, CreateChannelRequest, CreateInviteRequest, InteractivePromptView,
-    ListMessagesQuery, LoginRequest, MessageBlock, MessageId, MessageView, PrincipalId,
-    PrincipalKind, PrincipalView, PromptId, PromptOption, PromptResolution, PromptStyle,
-    ReactionGroup, RegisterRequest, ResolvePromptRequest, SearchHit, SearchQuery,
+    ChannelId, ChannelKind, ChannelView, ChecklistItem, ChecklistStatus, ClientFrame,
+    CreateAgentRequest, CreateAgentResponse, CreateChannelRequest, CreateInviteRequest,
+    InteractivePromptView, ListMessagesQuery, LoginRequest, MessageBlock, MessageId, MessageView,
+    PrincipalId, PrincipalKind, PrincipalView, PromptId, PromptOption, PromptResolution,
+    PromptStyle, ReactionGroup, RegisterRequest, ResolvePromptRequest, SearchHit, SearchQuery,
     SendMessageRequest, ServerFrame, TokenScope, ToolTraceStep, TraceStatus, UpdateAgentRequest,
     UpdateMessageRequest, UpdateProfileRequest,
 };
@@ -17,7 +17,28 @@ use tokio::runtime::Runtime;
 use tokio::sync::watch;
 
 use crate::cache::LocalCache;
-use crate::client::{AltingClient, ClientError};
+use crate::client::{AltingClient, ClientError, WsSender};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsTimings {
+    pub connect_timeout: Duration,
+    pub ping_interval: Duration,
+    pub idle_timeout: Duration,
+    pub send_timeout: Duration,
+    pub backoff_base: Duration,
+}
+
+impl Default for WsTimings {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(15),
+            ping_interval: Duration::from_secs(20),
+            idle_timeout: Duration::from_secs(45),
+            send_timeout: Duration::from_secs(10),
+            backoff_base: Duration::from_millis(250),
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FfiError {
@@ -973,6 +994,19 @@ impl FfiClientEngine {
         token: String,
         listener: Arc<dyn FfiSessionListener>,
     ) -> Result<Arc<FfiWorkspaceSession>, FfiError> {
+        self.connect_session_with_timings(server_url, token, listener, WsTimings::default())
+            .await
+    }
+}
+
+impl FfiClientEngine {
+    pub async fn connect_session_with_timings(
+        &self,
+        server_url: String,
+        token: String,
+        listener: Arc<dyn FfiSessionListener>,
+        timings: WsTimings,
+    ) -> Result<Arc<FfiWorkspaceSession>, FfiError> {
         let rt = Arc::clone(&self.rt);
         let data_dir = self.data_dir.clone();
         run_on_runtime(&self.rt, async move {
@@ -990,17 +1024,21 @@ impl FfiClientEngine {
             let cache = LocalCache::open(db_str).await?;
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (reconnect_tx, reconnect_rx) = watch::channel(());
             rt.spawn(run_ws_sync_loop(
                 client.clone(),
                 cache.clone(),
                 listener,
                 shutdown_rx,
+                reconnect_rx,
+                timings,
             ));
 
             Ok(Arc::new(FfiWorkspaceSession {
                 rt,
                 client,
                 shutdown_tx,
+                reconnect_tx,
             }))
         })
         .await
@@ -1012,6 +1050,7 @@ pub struct FfiWorkspaceSession {
     rt: Arc<OwnedRuntime>,
     client: AltingClient,
     shutdown_tx: watch::Sender<bool>,
+    reconnect_tx: watch::Sender<()>,
 }
 
 impl Drop for FfiWorkspaceSession {
@@ -1024,6 +1063,10 @@ impl Drop for FfiWorkspaceSession {
 impl FfiWorkspaceSession {
     pub fn disconnect(&self) {
         let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn reconnect_now(&self) {
+        self.reconnect_tx.send_replace(());
     }
 
     pub async fn me(&self) -> Result<FfiPrincipal, FfiError> {
@@ -1573,6 +1616,8 @@ async fn run_ws_sync_loop(
     cache: LocalCache,
     listener: Arc<dyn FfiSessionListener>,
     mut shutdown_rx: watch::Receiver<bool>,
+    mut reconnect_rx: watch::Receiver<()>,
+    timings: WsTimings,
 ) {
     let mut attempt: u32 = 0;
     notify_listener(&listener, |l| {
@@ -1590,6 +1635,7 @@ async fn run_ws_sync_loop(
         }
 
         let last_seq = cache.last_seq().await.unwrap_or(0);
+        reconnect_rx.borrow_and_update();
         let connect_res = tokio::select! {
             _ = shutdown_rx.changed() => {
                 notify_listener(&listener, |l| {
@@ -1597,66 +1643,98 @@ async fn run_ws_sync_loop(
                 }).await;
                 return;
             }
-            res = client.connect_ws(last_seq) => res,
+            _ = reconnect_rx.changed() => {
+                tracing::info!("websocket reconnect requested while connecting");
+                attempt = 0;
+                continue;
+            }
+            res = tokio::time::timeout(timings.connect_timeout, client.connect_ws(last_seq)) => res,
         };
 
-        if let Ok(mut ws) = connect_res {
-            attempt = 0;
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        let _ = ws.close().await;
-                        notify_listener(&listener, |l| {
-                            l.on_connection_status(FfiConnectionStatus::Disconnected)
-                        }).await;
-                        return;
-                    }
-                    frame_res = ws.next_frame() => {
-                        match frame_res {
-                            Ok(Some(ServerFrame::Welcome { .. })) => {
-                                notify_listener(&listener, |l| {
-                                    l.on_connection_status(FfiConnectionStatus::Connected)
-                                })
-                                .await;
-                                notify_listener(&listener, |l| l.on_resync_directory()).await;
-                            }
-                            Ok(Some(ServerFrame::CaughtUp { .. })) => {
-                                notify_listener(&listener, |l| {
-                                    l.on_connection_status(FfiConnectionStatus::Connected)
-                                })
-                                .await;
-                            }
-                            Ok(Some(ServerFrame::Event { event })) => {
-                                let _ = cache.set_last_seq(event.seq).await;
-                                dispatch_event(&cache, &listener, event).await;
-                            }
-                            Ok(Some(ServerFrame::Activity {
-                                principal_id,
-                                channel_id,
-                                thread_root_id,
-                                status,
-                            })) => {
-                                let pid = principal_id.to_string();
-                                let cid = channel_id.to_string();
-                                let root = thread_root_id.map(|id| id.to_string());
-                                notify_listener(&listener, move |l| {
-                                    l.on_activity(pid, cid, root, status)
-                                }).await;
-                            }
-                            Ok(Some(ServerFrame::ResyncRequired { .. })) => {
-                                break;
-                            }
-                            Ok(Some(ServerFrame::WakeTrigger { .. }))
-                            | Ok(Some(ServerFrame::Pong))
-                            | Ok(Some(ServerFrame::Error { .. }))
-                            | Ok(Some(ServerFrame::ClientReleaseAvailable { .. }))
-                            | Ok(Some(ServerFrame::Unknown)) => {}
-                            Ok(None) | Err(_) => {
-                                break;
+        let mut skip_backoff = false;
+        match connect_res {
+            Ok(Ok(ws)) => {
+                attempt = 0;
+                let (mut sender, mut receiver) = ws.split();
+                let mut pinger = Box::pin(ping_until_failure(&mut sender, timings));
+                let idle = tokio::time::sleep(timings.idle_timeout);
+                tokio::pin!(idle);
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            drop(pinger);
+                            let _ = sender.close().await;
+                            notify_listener(&listener, |l| {
+                                l.on_connection_status(FfiConnectionStatus::Disconnected)
+                            }).await;
+                            return;
+                        }
+                        _ = reconnect_rx.changed() => {
+                            tracing::info!("websocket reconnect requested");
+                            skip_backoff = true;
+                            break;
+                        }
+                        _ = &mut idle => {
+                            tracing::warn!("websocket idle timeout, reconnecting");
+                            break;
+                        }
+                        _ = &mut pinger => {
+                            break;
+                        }
+                        frame_res = receiver.next_frame() => {
+                            idle.as_mut().reset(tokio::time::Instant::now() + timings.idle_timeout);
+                            match frame_res {
+                                Ok(Some(ServerFrame::Welcome { .. })) => {
+                                    notify_listener(&listener, |l| {
+                                        l.on_connection_status(FfiConnectionStatus::Connected)
+                                    })
+                                    .await;
+                                    notify_listener(&listener, |l| l.on_resync_directory()).await;
+                                }
+                                Ok(Some(ServerFrame::CaughtUp { .. })) => {
+                                    notify_listener(&listener, |l| {
+                                        l.on_connection_status(FfiConnectionStatus::Connected)
+                                    })
+                                    .await;
+                                }
+                                Ok(Some(ServerFrame::Event { event })) => {
+                                    let _ = cache.set_last_seq(event.seq).await;
+                                    dispatch_event(&cache, &listener, event).await;
+                                }
+                                Ok(Some(ServerFrame::Activity {
+                                    principal_id,
+                                    channel_id,
+                                    thread_root_id,
+                                    status,
+                                })) => {
+                                    let pid = principal_id.to_string();
+                                    let cid = channel_id.to_string();
+                                    let root = thread_root_id.map(|id| id.to_string());
+                                    notify_listener(&listener, move |l| {
+                                        l.on_activity(pid, cid, root, status)
+                                    }).await;
+                                }
+                                Ok(Some(ServerFrame::ResyncRequired { .. })) => {
+                                    break;
+                                }
+                                Ok(Some(ServerFrame::WakeTrigger { .. }))
+                                | Ok(Some(ServerFrame::Pong))
+                                | Ok(Some(ServerFrame::Error { .. }))
+                                | Ok(Some(ServerFrame::ClientReleaseAvailable { .. }))
+                                | Ok(Some(ServerFrame::Unknown)) => {}
+                                Ok(None) | Err(_) => {
+                                    break;
+                                }
                             }
                         }
                     }
                 }
+            }
+            Ok(Err(e)) => {
+                tracing::warn!("websocket connect failed: {e}");
+            }
+            Err(_) => {
+                tracing::warn!("websocket connect timed out");
             }
         }
 
@@ -1673,15 +1751,50 @@ async fn run_ws_sync_loop(
         })
         .await;
 
-        let delay_ms = (250u64 << attempt.min(6)).min(15_000);
+        if skip_backoff {
+            attempt = 0;
+            continue;
+        }
+
+        let delay = timings
+            .backoff_base
+            .saturating_mul(1 << attempt.min(6))
+            .min(Duration::from_secs(15).max(timings.backoff_base));
         attempt = attempt.saturating_add(1);
 
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+            _ = tokio::time::sleep(delay) => {}
+            _ = reconnect_rx.changed() => {
+                attempt = 0;
+            }
             _ = shutdown_rx.changed() => {
                 notify_listener(&listener, |l| {
                     l.on_connection_status(FfiConnectionStatus::Disconnected)
                 }).await;
+                return;
+            }
+        }
+    }
+}
+
+async fn ping_until_failure(sender: &mut WsSender, timings: WsTimings) {
+    let mut ping = tokio::time::interval_at(
+        tokio::time::Instant::now() + timings.ping_interval,
+        timings.ping_interval,
+    );
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ping.tick().await;
+        let sent =
+            tokio::time::timeout(timings.send_timeout, sender.send_frame(&ClientFrame::Ping));
+        match sent.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!("websocket ping failed: {e}, reconnecting");
+                return;
+            }
+            Err(_) => {
+                tracing::warn!("websocket ping timed out, reconnecting");
                 return;
             }
         }

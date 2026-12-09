@@ -174,6 +174,9 @@ struct AltingMacApp: App {
                         appDelegate.orderAllWindowsBehind()
                     }
                 }
+                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+                    appModel.reconnectAll()
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1240, height: 800)
