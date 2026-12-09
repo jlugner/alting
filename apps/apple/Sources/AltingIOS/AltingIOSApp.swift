@@ -6,6 +6,7 @@ struct AltingIOSApp: App {
     @State private var appModel: AppModel
     @State private var uiState: IOSUiState
     @State private var automationServer: AutomationServer?
+    @Environment(\.scenePhase) private var scenePhase
 
     /// `--automation-port <n>` (or `ALTING_AUTOMATION_PORT`, set via `SIMCTL_CHILD_` in the Simulator).
     static func resolveAutomationPort() -> UInt16? {
@@ -57,6 +58,11 @@ struct AltingIOSApp: App {
     var body: some Scene {
         WindowGroup {
             RootView(appModel: appModel, uiState: uiState)
+        }
+        .onChange(of: scenePhase) { previous, phase in
+            if previous == .background, phase != .background {
+                appModel.reconnectAll()
+            }
         }
         .commands {
             CommandGroup(replacing: .newItem) {

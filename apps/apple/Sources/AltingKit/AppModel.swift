@@ -74,6 +74,12 @@ public final class AppModel {
         }
     }
 
+    public func reconnectAll() {
+        for workspace in workspaces {
+            workspace.reconnectNow()
+        }
+    }
+
     public func bootstrapServer(
         url: String,
         username: String,
