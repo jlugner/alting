@@ -437,6 +437,8 @@ pub struct FfiChannel {
     pub is_member: bool,
     pub created_by: String,
     pub created_at: i64,
+    pub last_read_seq: i64,
+    pub unread_count: u64,
 }
 
 impl From<ChannelView> for FfiChannel {
@@ -451,6 +453,8 @@ impl From<ChannelView> for FfiChannel {
             is_member: v.is_member,
             created_by: v.created_by.to_string(),
             created_at: v.created_at,
+            last_read_seq: v.last_read_seq,
+            unread_count: v.unread_count,
         }
     }
 }
@@ -1093,6 +1097,15 @@ impl FfiWorkspaceSession {
         run_on_runtime(&self.rt, async move {
             let resp = client.list_channels().await?;
             Ok(resp.channels.into_iter().map(Into::into).collect())
+        })
+        .await
+    }
+
+    pub async fn mark_channel_read(&self, channel_ref: String) -> Result<i64, FfiError> {
+        let client = self.client.clone();
+        run_on_runtime(&self.rt, async move {
+            let resp = client.mark_channel_read(&channel_ref).await?;
+            Ok(resp.last_read_seq)
         })
         .await
     }
@@ -1758,5 +1771,32 @@ async fn dispatch_event(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_channel_preserves_channel_view_read_cursor() {
+        let view = ChannelView {
+            id: ChannelId::new(),
+            kind: ChannelKind::Dm,
+            name: None,
+            topic: String::new(),
+            description: String::new(),
+            is_archived: false,
+            is_member: true,
+            created_by: PrincipalId::new_human(),
+            created_at: 42,
+            last_read_seq: 7,
+            unread_count: 5,
+        };
+        let ffi: FfiChannel = view.clone().into();
+        assert_eq!(ffi.last_read_seq, view.last_read_seq);
+        assert_eq!(ffi.unread_count, view.unread_count);
+        assert_eq!(ffi.id, view.id.to_string());
+        assert_eq!(ffi.kind, FfiChannelKind::Dm);
     }
 }
