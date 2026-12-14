@@ -88,3 +88,4 @@ target/debug/alting ui --port 18089 screenshot --out /tmp/alting-ios.png --appea
 | Rule | Enforcement |
 |------|-------------|
 | Prefer `cargo … --locked` over `--offline` in agent-facing docs | `scripts/check-no-cargo-offline.sh` (CI) |
+| Websocket `Welcome` resyncs the directory without advancing `last_seq` | `alting_core::directory::{follow_up_welcome, welcome_follow_up}` + its unit tests |

@@ -2,7 +2,7 @@ mod state;
 mod ui;
 
 use crate::config::{save_config, CliConfig};
-use alting_core::AltingClient;
+use alting_core::{follow_up_welcome, AltingClient, DirectorySnapshot};
 use alting_protocol::{
     AgentConfigView, BootstrapOwnerRequest, ChannelId, ChannelKind, ChannelView,
     CreateChannelRequest, CreateInviteRequest, EventEnvelope, ListMessagesQuery, LoginRequest,
@@ -29,7 +29,7 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use state::{
     channel_display_name, AddBotField, AddBotForm, AddBotModal, AddBotMode, AddExistingBot,
     AppState, AuthMode, BotCreateSubmission, ConnectionState, CreateChannelField,
-    CreateChannelModal, DirectorySnapshot, FocusPane, InspectorKind, InviteModal, LoginField,
+    CreateChannelModal, FocusPane, InspectorKind, InviteModal, LoginField,
     LoginModal, Modal, PromptResolveModal, QuickItem, QuickSwitcherModal, SidebarEntry,
     QUICK_EMOJIS,
 };
@@ -2077,39 +2077,11 @@ fn spawn_bootstrap(client: AltingClient, tx: mpsc::UnboundedSender<BackendMsg>) 
     });
 }
 
-struct WelcomeFollowUp {
-    last_seq: i64,
-    resync_directory: bool,
-}
-
-fn follow_up_welcome(last_seq: i64, _head_seq: i64) -> WelcomeFollowUp {
-    WelcomeFollowUp {
-        last_seq,
-        resync_directory: true,
-    }
-}
-
 fn spawn_directory_sync(client: AltingClient, tx: mpsc::UnboundedSender<BackendMsg>) {
     tokio::spawn(async move {
-        let channels = client
-            .list_channels()
-            .await
-            .ok()
-            .map(|listed| listed.channels);
-        let agents = client.list_agents().await.ok().map(|listed| listed.agents);
-        let principals = client
-            .list_principals()
-            .await
-            .ok()
-            .map(|listed| listed.principals);
-        if channels.is_none() && agents.is_none() && principals.is_none() {
-            return;
+        if let Some(snapshot) = client.fetch_directory().await {
+            let _ = tx.send(BackendMsg::DirectorySnapshot(snapshot));
         }
-        let _ = tx.send(BackendMsg::DirectorySnapshot(DirectorySnapshot {
-            channels,
-            agents,
-            principals,
-        }));
     });
 }
 
@@ -2989,19 +2961,6 @@ mod tests {
             payload,
             created_at: 1_796_500_100_000,
         }
-    }
-
-    #[test]
-    fn welcome_resyncs_the_directory_without_acking_unapplied_events() {
-        let follow = follow_up_welcome(4, 9);
-        assert!(
-            follow.resync_directory,
-            "welcome must refetch channels and members"
-        );
-        assert_eq!(
-            follow.last_seq, 4,
-            "welcome head_seq is not applied yet, acking it skips the gap on the next reconnect"
-        );
     }
 
     #[test]
