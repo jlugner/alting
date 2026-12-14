@@ -150,8 +150,12 @@ async fn ffi_bootstrap_connect_and_receive_message_upserted() {
     let me = session.me().await.unwrap();
     assert_eq!(me.handle, "jesper");
 
-    let channels = session.list_channels().await.unwrap();
-    assert!(channels.iter().any(|c| c.name.as_deref() == Some("general")));
+    let listed = session.list_channels().await.unwrap();
+    assert!(listed
+        .channels
+        .iter()
+        .any(|c| c.name.as_deref() == Some("general")));
+    let head_before = listed.head_seq;
 
     let created_ch = session
         .create_channel(
@@ -187,6 +191,9 @@ async fn ffi_bootstrap_connect_and_receive_message_upserted() {
     listener
         .wait_for(|e| e.upserted_messages.iter().any(|m| m.id == sent.id))
         .await;
+
+    let listed_after = session.list_channels().await.unwrap();
+    assert!(listed_after.head_seq > head_before);
 
     let reply = session
         .send_message(

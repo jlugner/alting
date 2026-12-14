@@ -1155,7 +1155,7 @@ public protocol FfiWorkspaceSessionProtocol : AnyObject {
     
     func listAgents() async throws  -> [FfiAgentConfig]
     
-    func listChannels() async throws  -> [FfiChannel]
+    func listChannels() async throws  -> FfiChannelList
     
     func listMessages(channelRef: String, limit: UInt32?, before: String?, threadRootId: String?) async throws  -> [FfiMessage]
     
@@ -1421,7 +1421,7 @@ open func listAgents()async throws  -> [FfiAgentConfig] {
         )
 }
     
-open func listChannels()async throws  -> [FfiChannel] {
+open func listChannels()async throws  -> FfiChannelList {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -1433,7 +1433,7 @@ open func listChannels()async throws  -> [FfiChannel] {
             pollFunc: ffi_alting_core_rust_future_poll_rust_buffer,
             completeFunc: ffi_alting_core_rust_future_complete_rust_buffer,
             freeFunc: ffi_alting_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeFfiChannel.lift,
+            liftFunc: FfiConverterTypeFfiChannelList.lift,
             errorHandler: FfiConverterTypeFfiError.lift
         )
 }
@@ -2111,10 +2111,12 @@ public struct FfiChannel {
     public var isMember: Bool
     public var createdBy: String
     public var createdAt: Int64
+    public var lastReadSeq: Int64
+    public var unreadCount: UInt64
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, kind: FfiChannelKind, name: String?, topic: String, description: String, isArchived: Bool, isMember: Bool, createdBy: String, createdAt: Int64) {
+    public init(id: String, kind: FfiChannelKind, name: String?, topic: String, description: String, isArchived: Bool, isMember: Bool, createdBy: String, createdAt: Int64, lastReadSeq: Int64, unreadCount: UInt64) {
         self.id = id
         self.kind = kind
         self.name = name
@@ -2124,6 +2126,8 @@ public struct FfiChannel {
         self.isMember = isMember
         self.createdBy = createdBy
         self.createdAt = createdAt
+        self.lastReadSeq = lastReadSeq
+        self.unreadCount = unreadCount
     }
 }
 
@@ -2158,6 +2162,12 @@ extension FfiChannel: Equatable, Hashable {
         if lhs.createdAt != rhs.createdAt {
             return false
         }
+        if lhs.lastReadSeq != rhs.lastReadSeq {
+            return false
+        }
+        if lhs.unreadCount != rhs.unreadCount {
+            return false
+        }
         return true
     }
 
@@ -2171,6 +2181,8 @@ extension FfiChannel: Equatable, Hashable {
         hasher.combine(isMember)
         hasher.combine(createdBy)
         hasher.combine(createdAt)
+        hasher.combine(lastReadSeq)
+        hasher.combine(unreadCount)
     }
 }
 
@@ -2190,7 +2202,9 @@ public struct FfiConverterTypeFfiChannel: FfiConverterRustBuffer {
                 isArchived: FfiConverterBool.read(from: &buf), 
                 isMember: FfiConverterBool.read(from: &buf), 
                 createdBy: FfiConverterString.read(from: &buf), 
-                createdAt: FfiConverterInt64.read(from: &buf)
+                createdAt: FfiConverterInt64.read(from: &buf), 
+                lastReadSeq: FfiConverterInt64.read(from: &buf), 
+                unreadCount: FfiConverterUInt64.read(from: &buf)
         )
     }
 
@@ -2204,6 +2218,8 @@ public struct FfiConverterTypeFfiChannel: FfiConverterRustBuffer {
         FfiConverterBool.write(value.isMember, into: &buf)
         FfiConverterString.write(value.createdBy, into: &buf)
         FfiConverterInt64.write(value.createdAt, into: &buf)
+        FfiConverterInt64.write(value.lastReadSeq, into: &buf)
+        FfiConverterUInt64.write(value.unreadCount, into: &buf)
     }
 }
 
@@ -2220,6 +2236,72 @@ public func FfiConverterTypeFfiChannel_lift(_ buf: RustBuffer) throws -> FfiChan
 #endif
 public func FfiConverterTypeFfiChannel_lower(_ value: FfiChannel) -> RustBuffer {
     return FfiConverterTypeFfiChannel.lower(value)
+}
+
+
+public struct FfiChannelList {
+    public var channels: [FfiChannel]
+    public var headSeq: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(channels: [FfiChannel], headSeq: Int64) {
+        self.channels = channels
+        self.headSeq = headSeq
+    }
+}
+
+
+
+extension FfiChannelList: Equatable, Hashable {
+    public static func ==(lhs: FfiChannelList, rhs: FfiChannelList) -> Bool {
+        if lhs.channels != rhs.channels {
+            return false
+        }
+        if lhs.headSeq != rhs.headSeq {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(channels)
+        hasher.combine(headSeq)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiChannelList: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiChannelList {
+        return
+            try FfiChannelList(
+                channels: FfiConverterSequenceTypeFfiChannel.read(from: &buf), 
+                headSeq: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiChannelList, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeFfiChannel.write(value.channels, into: &buf)
+        FfiConverterInt64.write(value.headSeq, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiChannelList_lift(_ buf: RustBuffer) throws -> FfiChannelList {
+    return try FfiConverterTypeFfiChannelList.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiChannelList_lower(_ value: FfiChannelList) -> RustBuffer {
+    return FfiConverterTypeFfiChannelList.lower(value)
 }
 
 
@@ -4633,7 +4715,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_alting_core_checksum_method_ffiworkspacesession_list_agents() != 62349) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_alting_core_checksum_method_ffiworkspacesession_list_channels() != 61927) {
+    if (uniffi_alting_core_checksum_method_ffiworkspacesession_list_channels() != 3399) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_alting_core_checksum_method_ffiworkspacesession_list_messages() != 38625) {
