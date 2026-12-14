@@ -113,6 +113,8 @@ public final class WorkspaceStore: Identifiable {
     private var seenReplyIds: Set<String> = []
     @ObservationIgnored
     private var requestedAvatarIds: Set<String> = []
+    @ObservationIgnored
+    private var unreadAppliedThrough: Int64 = 0
 
     public init(
         server: SavedServer,
@@ -171,16 +173,18 @@ public final class WorkspaceStore: Identifiable {
             async let channelsTask = session.listChannels()
             async let agentsTask = session.listAgents()
             async let principalsTask = session.listPrincipals()
-            let (fetchedChannels, fetchedAgents, fetchedPrincipals) = try await (
+            let (listed, fetchedAgents, fetchedPrincipals) = try await (
                 channelsTask,
                 agentsTask,
                 principalsTask
             )
+            let fetchedChannels = listed.channels
 
             self.channels = fetchedChannels
             self.agents = fetchedAgents
             self.principals = fetchedPrincipals
             self.principalsById = Dictionary(uniqueKeysWithValues: fetchedPrincipals.map { ($0.id, $0) })
+            installUnreadSnapshot(from: fetchedChannels, headSeq: listed.headSeq)
             for principal in fetchedPrincipals {
                 knownHandles[principal.id] = principal.handle
                 prefetchAvatarIfNeeded(urlOrId: principal.avatarUrl)
@@ -813,6 +817,21 @@ public final class WorkspaceStore: Identifiable {
         } else {
             channels.append(channel)
         }
+        if channel.id != selectedChannelId {
+            if channel.unreadCount > 0 {
+                unreadCounts[channel.id] = Int(channel.unreadCount)
+            } else {
+                unreadCounts[channel.id] = nil
+            }
+        }
+    }
+
+    private func installUnreadSnapshot(from channels: [FfiChannel], headSeq: Int64) {
+        unreadCounts = [:]
+        for channel in channels where channel.unreadCount > 0 && channel.id != selectedChannelId {
+            unreadCounts[channel.id] = Int(channel.unreadCount)
+        }
+        unreadAppliedThrough = headSeq
     }
 
     private func upsertAgent(_ agent: FfiAgentConfig) {

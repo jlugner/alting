@@ -7,9 +7,9 @@ use alting_protocol::{
     AgentConfigView, AgentInvokePolicy, AgentReadScope, AttachmentView, BootstrapOwnerRequest,
     ChannelId, ChannelKind, ChannelView, ChecklistItem, ChecklistStatus, CreateAgentRequest,
     CreateAgentResponse, CreateChannelRequest, CreateInviteRequest, InteractivePromptView,
-    ListMessagesQuery, LoginRequest, MessageBlock, MessageId, MessageView, PrincipalId,
-    PrincipalKind, PrincipalView, PromptId, PromptOption, PromptResolution, PromptStyle,
-    ReactionGroup, RegisterRequest, ResolvePromptRequest, SearchHit, SearchQuery,
+    ListChannelsResponse, ListMessagesQuery, LoginRequest, MessageBlock, MessageId, MessageView,
+    PrincipalId, PrincipalKind, PrincipalView, PromptId, PromptOption, PromptResolution,
+    PromptStyle, ReactionGroup, RegisterRequest, ResolvePromptRequest, SearchHit, SearchQuery,
     SendMessageRequest, ServerFrame, TokenScope, ToolTraceStep, TraceStatus, UpdateAgentRequest,
     UpdateMessageRequest, UpdateProfileRequest,
 };
@@ -437,20 +437,53 @@ pub struct FfiChannel {
     pub is_member: bool,
     pub created_by: String,
     pub created_at: i64,
+    pub last_read_seq: i64,
+    pub unread_count: u64,
 }
 
 impl From<ChannelView> for FfiChannel {
     fn from(v: ChannelView) -> Self {
+        let ChannelView {
+            id,
+            kind,
+            name,
+            topic,
+            description,
+            is_archived,
+            is_member,
+            created_by,
+            created_at,
+            last_read_seq,
+            unread_count,
+        } = v;
         Self {
-            id: v.id.to_string(),
-            kind: v.kind.into(),
-            name: v.name,
-            topic: v.topic,
-            description: v.description,
-            is_archived: v.is_archived,
-            is_member: v.is_member,
-            created_by: v.created_by.to_string(),
-            created_at: v.created_at,
+            id: id.to_string(),
+            kind: kind.into(),
+            name,
+            topic,
+            description,
+            is_archived,
+            is_member,
+            created_by: created_by.to_string(),
+            created_at,
+            last_read_seq,
+            unread_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiChannelList {
+    pub channels: Vec<FfiChannel>,
+    pub head_seq: i64,
+}
+
+impl From<ListChannelsResponse> for FfiChannelList {
+    fn from(v: ListChannelsResponse) -> Self {
+        let ListChannelsResponse { channels, head_seq } = v;
+        Self {
+            channels: channels.into_iter().map(Into::into).collect(),
+            head_seq,
         }
     }
 }
@@ -1088,11 +1121,11 @@ impl FfiWorkspaceSession {
         .await
     }
 
-    pub async fn list_channels(&self) -> Result<Vec<FfiChannel>, FfiError> {
+    pub async fn list_channels(&self) -> Result<FfiChannelList, FfiError> {
         let client = self.client.clone();
         run_on_runtime(&self.rt, async move {
             let resp = client.list_channels().await?;
-            Ok(resp.channels.into_iter().map(Into::into).collect())
+            Ok(resp.into())
         })
         .await
     }
@@ -1758,5 +1791,66 @@ async fn dispatch_event(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_channel_preserves_every_channel_view_field() {
+        let view = ChannelView {
+            id: ChannelId::new(),
+            kind: ChannelKind::Dm,
+            name: Some("peer".to_string()),
+            topic: "topic".to_string(),
+            description: "desc".to_string(),
+            is_archived: true,
+            is_member: true,
+            created_by: PrincipalId::new_human(),
+            created_at: 42,
+            last_read_seq: 7,
+            unread_count: 5,
+        };
+        let ffi: FfiChannel = view.clone().into();
+        assert_eq!(ffi.id, view.id.to_string());
+        assert_eq!(ffi.kind, FfiChannelKind::Dm);
+        assert_eq!(ffi.name, view.name);
+        assert_eq!(ffi.topic, view.topic);
+        assert_eq!(ffi.description, view.description);
+        assert_eq!(ffi.is_archived, view.is_archived);
+        assert_eq!(ffi.is_member, view.is_member);
+        assert_eq!(ffi.created_by, view.created_by.to_string());
+        assert_eq!(ffi.created_at, view.created_at);
+        assert_eq!(ffi.last_read_seq, view.last_read_seq);
+        assert_eq!(ffi.unread_count, view.unread_count);
+    }
+
+    #[test]
+    fn ffi_channel_list_preserves_list_channels_response_head_seq() {
+        let channel = ChannelView {
+            id: ChannelId::new(),
+            kind: ChannelKind::Public,
+            name: Some("general".to_string()),
+            topic: String::new(),
+            description: String::new(),
+            is_archived: false,
+            is_member: true,
+            created_by: PrincipalId::new_human(),
+            created_at: 1,
+            last_read_seq: 3,
+            unread_count: 2,
+        };
+        let resp = ListChannelsResponse {
+            channels: vec![channel.clone()],
+            head_seq: 99,
+        };
+        let listed: FfiChannelList = resp.into();
+        assert_eq!(listed.head_seq, 99);
+        assert_eq!(listed.channels.len(), 1);
+        assert_eq!(listed.channels[0].id, channel.id.to_string());
+        assert_eq!(listed.channels[0].last_read_seq, 3);
+        assert_eq!(listed.channels[0].unread_count, 2);
     }
 }
