@@ -88,3 +88,4 @@ target/debug/alting ui --port 18089 screenshot --out /tmp/alting-ios.png --appea
 | Rule | Enforcement |
 |------|-------------|
 | Prefer `cargo … --locked` over `--offline` in agent-facing docs | `scripts/check-no-cargo-offline.sh` (CI) |
+| `apps/apple/Sources/AltingFFI/alting_core.swift` matches `alting-core`; regenerate with `cargo run -p xtask -- generate-bindings` | `cargo run -p xtask -- check-bindings` (CI) |
