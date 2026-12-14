@@ -1,3 +1,4 @@
+use alting_core::DirectorySnapshot;
 use alting_protocol::{
     AgentConfigView, AgentInvokePolicy, AgentReadScope, ChannelId, ChannelKind, ChannelView,
     CreateAgentRequest, EventEnvelope, InteractivePromptView, MessageBlock, MessageId, MessageView,
@@ -76,13 +77,6 @@ impl SidebarEntry {
     pub fn is_channel(&self) -> bool {
         matches!(self, Self::Channel(_))
     }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct DirectorySnapshot {
-    pub channels: Option<Vec<ChannelView>>,
-    pub agents: Option<Vec<AgentConfigView>>,
-    pub principals: Option<Vec<PrincipalView>>,
 }
 
 #[derive(Debug, Clone, Default)]

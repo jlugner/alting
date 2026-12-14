@@ -18,6 +18,7 @@ use tokio::sync::watch;
 
 use crate::cache::LocalCache;
 use crate::client::{AltingClient, ClientError};
+use crate::directory::welcome_follow_up;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FfiError {
@@ -1613,12 +1614,16 @@ async fn run_ws_sync_loop(
                     }
                     frame_res = ws.next_frame() => {
                         match frame_res {
-                            Ok(Some(ServerFrame::Welcome { .. })) => {
+                            Ok(Some(frame @ ServerFrame::Welcome { .. })) => {
                                 notify_listener(&listener, |l| {
                                     l.on_connection_status(FfiConnectionStatus::Connected)
                                 })
                                 .await;
-                                notify_listener(&listener, |l| l.on_resync_directory()).await;
+                                if welcome_follow_up(&frame, last_seq)
+                                    .is_some_and(|follow| follow.resync_directory)
+                                {
+                                    notify_listener(&listener, |l| l.on_resync_directory()).await;
+                                }
                             }
                             Ok(Some(ServerFrame::CaughtUp { .. })) => {
                                 notify_listener(&listener, |l| {
