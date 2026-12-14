@@ -401,16 +401,11 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> R
         if !file_type.is_file() {
             continue;
         }
-        let swift = name.ends_with(".swift");
-        let rust = name.ends_with(".rs");
-        if !swift && !rust {
+        if !name.ends_with(".swift") && !name.ends_with(".rs") {
             continue;
         }
         let rel = rel_path(root, &path)?;
-        if is_generated(&rel) {
-            continue;
-        }
-        if rust || rel.starts_with("apps/apple/") {
+        if !is_generated(&rel) {
             out.push((rel, path));
         }
     }
@@ -712,24 +707,33 @@ mod tests {
         );
         write_file(root, "nested/lib.rs", b"// banned\n");
         write_file(root, "scripts/keep.rs", b"// banned\n");
-        write_file(root, "scripts/skip.swift", b"// banned\n");
+        write_file(root, "scripts/tool.swift", b"// banned\n");
         write_file(root, "target/skip.rs", b"// banned\n");
         write_file(root, "target/nested/skip.rs", b"// banned\n");
         write_file(root, "crates/foo/target/skip.rs", b"// banned\n");
         write_file(root, ".git/skip.rs", b"// banned\n");
         write_file(root, ".hidden/skip.rs", b"// banned\n");
         write_file(root, ".hidden/bad.rs", b"\xff\xfe");
-        write_file(root, "apps/other/Skip.swift", b"// banned\n");
+        write_file(root, "apps/other/Other.swift", b"// banned\n");
         write_file(root, "apps/apple.swift", b"// banned\n");
+        write_file(root, "Package.swift", b"// swift-tools-version: 5.9\n");
+        write_file(
+            root,
+            "target/AltingFFI/alting_core.swift",
+            b"// banned\n",
+        );
         assert_eq!(
             scan_workspace(root).unwrap(),
             vec![
                 "a.rs:2:1: comment not allowed".to_string(),
+                "apps/apple.swift:1:1: comment not allowed".to_string(),
                 "apps/apple/Foo.swift:1:1: comment not allowed".to_string(),
                 "apps/apple/Sources/AltingFFI/hand.swift:1:1: comment not allowed".to_string(),
                 "apps/apple/Sources/Bar.swift:1:1: comment not allowed".to_string(),
+                "apps/other/Other.swift:1:1: comment not allowed".to_string(),
                 "nested/lib.rs:1:1: comment not allowed".to_string(),
                 "scripts/keep.rs:1:1: comment not allowed".to_string(),
+                "scripts/tool.swift:1:1: comment not allowed".to_string(),
             ]
         );
     }

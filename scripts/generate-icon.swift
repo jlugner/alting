@@ -4,8 +4,6 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-// MARK: - Paths
-
 let fileManager = FileManager.default
 let cwd = URL(fileURLWithPath: fileManager.currentDirectoryPath)
 let resourcesDir = cwd.appendingPathComponent("apps/apple/Resources", isDirectory: true)
@@ -22,8 +20,6 @@ try fileManager.createDirectory(at: iconsetDir, withIntermediateDirectories: tru
 defer {
     try? fileManager.removeItem(at: tempRoot)
 }
-
-// MARK: - Helpers
 
 func color(_ hex: UInt32, alpha: CGFloat = 1.0) -> CGColor {
     let r = CGFloat((hex >> 16) & 0xFF) / 255.0
@@ -71,7 +67,6 @@ func makeContinuousRoundedRectPath(_ rect: CGRect, radius: CGFloat) -> CGPath {
     return path
 }
 
-/// Generates a seamless dark Nordic volcanic basalt stone surface (no tiling, premultiplied dark sRGB).
 let basaltSurfaceImage: CGImage? = {
     let size = 512
     var pixels = [UInt8](repeating: 0, count: size * size * 4)
@@ -103,7 +98,6 @@ let basaltSurfaceImage: CGImage? = {
             let nx = Double(x) / Double(size)
             let ny = Double(y) / Double(size)
 
-            // Multi-octave organic stone relief (smooth rock planes + fine mineral grit)
             let f1 = valueNoise(nx * 5.0, ny * 5.0)
             let f2 = valueNoise(nx * 14.0 + 3.1, ny * 14.0 + 1.7)
             let f3 = valueNoise(nx * 36.0 + 8.4, ny * 36.0 + 5.2)
@@ -114,7 +108,6 @@ let basaltSurfaceImage: CGImage? = {
 
             let stone = (f1 * 0.44 + f2 * 0.28 + f3 * 0.16 + strata * 0.08 + micro * 0.04)
 
-            // Radial falloff + warm bronze torchlight from top-center (matching dark Nordic stone)
             let dx = nx - 0.5
             let dyTop = ny - 0.18
             let topGlow = max(0.0, 1.0 - hypot(dx * 1.15, dyTop * 1.25) * 1.35)
@@ -150,7 +143,6 @@ let basaltSurfaceImage: CGImage? = {
     )
 }()
 
-/// Elder Futhark ANSUZ (ᚨ) rune geometry with clean flush junctions and chiseled bevels.
 func makeAnsuzPolygons(inset: CGFloat = 0) -> [CGPath] {
     let halfW = max(5.0, 28.0 - inset)
     let armHalf = max(4.5, 25.0 - inset)
@@ -158,7 +150,6 @@ func makeAnsuzPolygons(inset: CGFloat = 0) -> [CGPath] {
     let topY: CGFloat = 746.0 - inset * 0.9
     let botY: CGFloat = 276.0 + inset * 0.9
 
-    // Vertical stave with clean chiseled wedge ends
     let stave = CGMutablePath()
     stave.move(to: CGPoint(x: cx - halfW, y: topY - 16))
     stave.addLine(to: CGPoint(x: cx, y: topY + 6))
@@ -189,7 +180,6 @@ func makeAnsuzPolygons(inset: CGFloat = 0) -> [CGPath] {
         return arm
     }
 
-    // Upper arm meets inside upper stave cleanly without protruding above stave tip
     let upperArm = makeArm(startY: 708.0, endX: 640.0, endY: 540.0)
     let lowerArm = makeArm(startY: 548.0, endX: 640.0, endY: 380.0)
 
@@ -216,9 +206,7 @@ func makeMergedAnsuzPath(expand: CGFloat = 0) -> CGPath {
     return combined
 }
 
-/// `fullBleed`: iOS variant. The squircle's interior fills the square canvas with no transparency,
-/// shadow, or rim, because iOS applies its own mask.
-func renderIcon(pixelSize: Int, fullBleed: Bool = false) -> Data? {
+func renderIcon(pixelSize: Int, osAppliesMask: Bool = false) -> Data? {
     let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     guard let ctx = CGContext(
         data: nil,
@@ -236,13 +224,12 @@ func renderIcon(pixelSize: Int, fullBleed: Bool = false) -> Data? {
     ctx.setAllowsAntialiasing(true)
     ctx.setShouldAntialias(true)
 
-    // 1. Apple HIG 824x824 centered squircle inside 1024x1024 transparent canvas
     let squircleRect = CGRect(x: 100, y: 100, width: 824, height: 824)
-    let squirclePath = fullBleed
+    let squirclePath = osAppliesMask
         ? CGPath(rect: squircleRect, transform: nil)
         : makeContinuousRoundedRectPath(squircleRect, radius: 185)
 
-    if fullBleed {
+    if osAppliesMask {
         let scale = CGFloat(pixelSize) / squircleRect.width
         ctx.scaleBy(x: scale, y: scale)
         ctx.translateBy(x: -squircleRect.minX, y: -squircleRect.minY)
@@ -251,9 +238,8 @@ func renderIcon(pixelSize: Int, fullBleed: Bool = false) -> Data? {
         ctx.scaleBy(x: scale, y: scale)
     }
 
-    // Soft outer drop shadow
     ctx.saveGState()
-    if !fullBleed {
+    if !osAppliesMask {
     ctx.setShadow(
         offset: CGSize(width: 0, height: -14),
         blur: 32,
@@ -265,7 +251,6 @@ func renderIcon(pixelSize: Int, fullBleed: Bool = false) -> Data? {
     ctx.fillPath()
     ctx.restoreGState()
 
-    // 2. Clipped seamless carved dark Nordic volcanic basalt stone surface
     ctx.saveGState()
     ctx.addPath(squirclePath)
     ctx.clip()
@@ -277,7 +262,6 @@ func renderIcon(pixelSize: Int, fullBleed: Bool = false) -> Data? {
         ctx.fill(squircleRect)
     }
 
-    // Vignette around edges for sculpted stone depth
     let vignetteColors = [
         color(0x000000, alpha: 0.0),
         color(0x07090D, alpha: 0.45),
@@ -292,7 +276,6 @@ func renderIcon(pixelSize: Int, fullBleed: Bool = false) -> Data? {
         options: [.drawsAfterEndLocation]
     )
 
-    // Warm bronze radial aura subtly illuminating the basalt behind the Ansuz rune
     let auraColors = [
         color(0xFF9F38, alpha: 0.16),
         color(0xA46221, alpha: 0.05),
@@ -308,8 +291,6 @@ func renderIcon(pixelSize: Int, fullBleed: Bool = false) -> Data? {
         options: [.drawsBeforeStartLocation]
     )
 
-    // 3. Minimalist Single Rune — Elder Futhark ANSUZ (ᚨ)
-    // Recessed carved basalt trough
     let recessPath = makeMergedAnsuzPath(expand: 10)
     ctx.saveGState()
     ctx.setShadow(
@@ -322,7 +303,6 @@ func renderIcon(pixelSize: Int, fullBleed: Bool = false) -> Data? {
     ctx.fillPath()
     ctx.restoreGState()
 
-    // Warm ember glow inside the carved rune bed
     let runePath = makeMergedAnsuzPath(expand: 0)
     ctx.saveGState()
     ctx.setShadow(
@@ -335,7 +315,6 @@ func renderIcon(pixelSize: Int, fullBleed: Bool = false) -> Data? {
     ctx.fillPath()
     ctx.restoreGState()
 
-    // Burnished forged Viking bronze-gold primary body
     ctx.saveGState()
     ctx.addPath(runePath)
     ctx.clip()
@@ -353,7 +332,6 @@ func renderIcon(pixelSize: Int, fullBleed: Bool = false) -> Data? {
     )
     ctx.restoreGState()
 
-    // Faceted inner ember-gold ridge highlight
     let ridgePath = makeMergedAnsuzPath(expand: -13)
     ctx.saveGState()
     ctx.addPath(ridgePath)
@@ -372,8 +350,7 @@ func renderIcon(pixelSize: Int, fullBleed: Bool = false) -> Data? {
     )
     ctx.restoreGState()
 
-    // Warm bronze specular rim bevel around the squircle
-    if !fullBleed {
+    if !osAppliesMask {
     ctx.saveGState()
     let rimPath = makeContinuousRoundedRectPath(squircleRect.insetBy(dx: 2.5, dy: 2.5), radius: 182)
     ctx.addPath(rimPath)
@@ -395,15 +372,13 @@ func renderIcon(pixelSize: Int, fullBleed: Bool = false) -> Data? {
     ctx.restoreGState()
     }
 
-    ctx.restoreGState() // End squircle clip
+    ctx.restoreGState()
 
     guard let cgImage = ctx.makeImage() else { return nil }
     let rep = NSBitmapImageRep(cgImage: cgImage)
     rep.size = NSSize(width: pixelSize, height: pixelSize)
     return rep.representation(using: .png, properties: [:])
 }
-
-// MARK: - Export Iconset & Preview
 
 let iconSpecs: [(String, Int)] = [
     ("icon_16x16.png", 16),
@@ -432,7 +407,7 @@ guard let previewData = renderIcon(pixelSize: 512) else {
 }
 try previewData.write(to: previewOut)
 
-guard let iosData = renderIcon(pixelSize: 1024, fullBleed: true) else {
+guard let iosData = renderIcon(pixelSize: 1024, osAppliesMask: true) else {
     fputs("Failed to render AppIcon-ios.png\n", stderr)
     exit(1)
 }
