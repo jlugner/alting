@@ -7,8 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod comments;
 mod ios;
+mod version;
 
 const DEVELOPER_DIR: &str = "/Applications/Xcode.app/Contents/Developer";
+const USAGE: &str = "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app> [--release] [--disable-sandbox] [--ios] [--device]\n       cargo run -p xtask -- check-comments\n       cargo run -p xtask -- bump-version <patch|minor|major|X.Y.Z>";
 
 #[derive(Debug, Clone, Copy, Default)]
 struct BuildOptions {
@@ -77,36 +79,10 @@ fn resolve_version(root: &Path) -> String {
         }
     }
 
-    let cargo_toml = root.join("Cargo.toml");
-    if let Ok(contents) = fs::read_to_string(cargo_toml) {
-        let mut in_workspace_package = false;
-        for line in contents.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                in_workspace_package = trimmed == "[workspace.package]";
-                continue;
-            }
-            if !in_workspace_package || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some(rest) = trimmed.strip_prefix("version") {
-                let rest = rest.trim_start();
-                if let Some(val) = rest.strip_prefix('=') {
-                    let val = val.trim();
-                    if let Some(unquoted) = val
-                        .strip_prefix('"')
-                        .and_then(|s| s.split('"').next())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        return unquoted.to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    "0.1.0".to_string()
+    fs::read_to_string(root.join("Cargo.toml"))
+        .ok()
+        .and_then(|contents| version::workspace_version(&contents).map(str::to_string))
+        .unwrap_or_else(|| "0.1.0".to_string())
 }
 
 fn xml_escape(input: &str) -> String {
@@ -527,10 +503,22 @@ fn main() -> ExitCode {
         return comments::run(&root);
     }
 
+    if args.first().map(String::as_str) == Some("bump-version") {
+        let [_, spec] = args.as_slice() else {
+            eprintln!("Usage: cargo run -p xtask -- bump-version <patch|minor|major|X.Y.Z>");
+            return ExitCode::from(2);
+        };
+        return match version::bump_version(&root, &cargo_bin(), spec) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("xtask error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let Some(subcommand) = args.first().map(|s| s.as_str()) else {
-        eprintln!(
-            "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app|check-comments> [--release] [--disable-sandbox] [--ios] [--device]"
-        );
+        eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
 
@@ -538,9 +526,7 @@ fn main() -> ExitCode {
         Ok(opts) => opts,
         Err(err) => {
             eprintln!("xtask error: {err}");
-            eprintln!(
-                "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app|check-comments> [--release] [--disable-sandbox] [--ios] [--device]"
-            );
+            eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -551,9 +537,7 @@ fn main() -> ExitCode {
         "build-dmg" => build_dmg(&root, opts),
         "build-ios-app" => ios::build_ios_app(&root, opts.release, opts.device),
         _ => {
-            eprintln!(
-                "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app|check-comments> [--release] [--disable-sandbox] [--ios] [--device]"
-            );
+            eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };

@@ -14,8 +14,25 @@ permissions:
   contents: write
 
 jobs:
+  release-version:
+    name: Check tag matches Cargo.toml version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare release tag with workspace version
+        id: check
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          version="$(scripts/check-release-tag.sh "$RELEASE_TAG")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   build-cli:
     name: Build alting (${{ matrix.target }})
+    needs: release-version
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -69,6 +86,7 @@ jobs:
 
   build-macos-app:
     name: Build Alting.app (arm64)
+    needs: release-version
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -98,23 +116,14 @@ jobs:
 
       - name: Zip Alting.app
         shell: bash
+        env:
+          VERSION: ${{ needs.release-version.outputs.version }}
         run: |
           set -euo pipefail
-          version="$(
-            awk '
-              $0 == "[workspace.package]" { in_ws = 1; next }
-              in_ws && $0 ~ /^\[/ { in_ws = 0 }
-              in_ws && $1 == "version" {
-                gsub(/"/, "", $3)
-                print $3
-                exit
-              }
-            ' Cargo.toml
-          )"
-          test -n "$version"
+          test -n "$VERSION"
           test -d target/Alting.app
           mkdir -p dist
-          zip_name="Alting-${version}-macos.zip"
+          zip_name="Alting-${VERSION}-macos.zip"
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent \
             target/Alting.app "dist/${zip_name}"
           rm -rf /tmp/alting-zip-check

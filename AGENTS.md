@@ -88,3 +88,5 @@ target/debug/alting ui --port 18089 screenshot --out /tmp/alting-ios.png --appea
 | Rule | Enforcement |
 |------|-------------|
 | Prefer `cargo … --locked` over `--offline` in agent-facing docs | `scripts/check-no-cargo-offline.sh` (CI) |
+| Workspace version bumps go through `cargo run -p xtask -- bump-version …` | `xtask` `bump-version`; release tags must match via `scripts/check-release-tag.sh` |
+| No non-doc `//` / `/* */` in any scanned `*.rs` / `*.swift` (including `scripts/*.swift`) | `cargo run -p xtask -- check-comments` (CI) |
