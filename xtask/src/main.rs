@@ -1,4 +1,5 @@
 use std::env;
+use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,9 @@ mod comments;
 mod ios;
 
 const DEVELOPER_DIR: &str = "/Applications/Xcode.app/Contents/Developer";
+const SWIFT_BINDINGS: &str = "apps/apple/Sources/AltingFFI/alting_core.swift";
+const SWIFT_OUT: &str = "target/uniffi-swift";
+const USAGE: &str = "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app|generate-bindings|check-bindings|check-comments> [--release] [--disable-sandbox] [--ios] [--device]";
 
 #[derive(Debug, Clone, Copy, Default)]
 struct BuildOptions {
@@ -45,7 +49,10 @@ fn run_cmd_capture(cmd: &mut Command, label: &str) -> Result<String, String> {
         .map_err(|e| format!("failed to launch {label}: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("{label} exited with status {}: {stderr}", output.status));
+        return Err(format!(
+            "{label} exited with status {}: {stderr}",
+            output.status
+        ));
     }
     String::from_utf8(output.stdout)
         .map(|s| s.trim().to_string())
@@ -138,10 +145,8 @@ fn json_escape(input: &str) -> String {
     out
 }
 
-fn build_xcframework(root: &Path, release: bool, include_ios: bool) -> Result<(), String> {
-    let cargo = cargo_bin();
-
-    let mut build_cmd = Command::new(&cargo);
+fn generate_swift_bindings(root: &Path, release: bool, out_dir: &Path) -> Result<PathBuf, String> {
+    let mut build_cmd = Command::new(cargo_bin());
     build_cmd
         .current_dir(root)
         .args(["build", "-p", "alting-core", "--locked"]);
@@ -152,39 +157,105 @@ fn build_xcframework(root: &Path, release: bool, include_ios: bool) -> Result<()
 
     let profile_dir = if release { "release" } else { "debug" };
     let target_dir = root.join("target").join(profile_dir);
-    let dylib_path = target_dir.join("libalting_core.dylib");
-    let staticlib_path = target_dir.join("libalting_core.a");
+    let library_path = target_dir.join(format!("{DLL_PREFIX}alting_core{DLL_SUFFIX}"));
     let bindgen_bin = target_dir.join("uniffi-bindgen");
 
-    if !dylib_path.exists() {
-        return Err(format!("missing {}", dylib_path.display()));
-    }
-    if !staticlib_path.exists() {
-        return Err(format!("missing {}", staticlib_path.display()));
+    if !library_path.exists() {
+        return Err(format!("missing {}", library_path.display()));
     }
     if !bindgen_bin.exists() {
         return Err(format!("missing {}", bindgen_bin.display()));
     }
 
-    let swift_out = root.join("target/uniffi-swift");
-    if swift_out.exists() {
-        fs::remove_dir_all(&swift_out)
-            .map_err(|e| format!("failed to clean {}: {e}", swift_out.display()))?;
+    if out_dir.exists() {
+        fs::remove_dir_all(out_dir)
+            .map_err(|e| format!("failed to clean {}: {e}", out_dir.display()))?;
     }
-    fs::create_dir_all(&swift_out)
-        .map_err(|e| format!("failed to create {}: {e}", swift_out.display()))?;
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
 
     let mut bindgen_cmd = Command::new(&bindgen_bin);
     bindgen_cmd.current_dir(root).args([
         "generate",
         "--library",
-        dylib_path.to_str().ok_or("non-UTF8 dylib path")?,
+        library_path.to_str().ok_or("non-UTF8 library path")?,
         "--language",
         "swift",
+        "--no-format",
         "--out-dir",
-        swift_out.to_str().ok_or("non-UTF8 swift_out path")?,
+        out_dir.to_str().ok_or("non-UTF8 out_dir path")?,
     ]);
     run_cmd(&mut bindgen_cmd, "uniffi-bindgen generate")?;
+    Ok(target_dir)
+}
+
+fn regenerate_bindings(root: &Path, release: bool) -> Result<PathBuf, String> {
+    let swift_out = root.join(SWIFT_OUT);
+    let target_dir = generate_swift_bindings(root, release, &swift_out)?;
+    let swift_dest = root.join(SWIFT_BINDINGS);
+    if let Some(parent) = swift_dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    fs::copy(swift_out.join("alting_core.swift"), &swift_dest)
+        .map_err(|e| format!("failed to copy {}: {e}", swift_dest.display()))?;
+    println!("Generated {}", swift_dest.display());
+    Ok(target_dir)
+}
+
+fn bindings_drift(committed: &str, generated: &str) -> Option<String> {
+    if committed == generated {
+        return None;
+    }
+    let mut committed_lines = committed.lines();
+    let mut generated_lines = generated.lines();
+    let mut line = 1;
+    loop {
+        match (committed_lines.next(), generated_lines.next()) {
+            (Some(c), Some(g)) if c == g => line += 1,
+            (Some(c), Some(g)) => {
+                return Some(format!(
+                    "line {line} differs\n  committed: {c}\n  generated: {g}"
+                ))
+            }
+            (Some(c), None) => {
+                return Some(format!("line {line} is only in the committed file: {c}"))
+            }
+            (None, Some(g)) => {
+                return Some(format!("line {line} is only in the generated file: {g}"))
+            }
+            (None, None) => return Some("line endings differ".to_string()),
+        }
+    }
+}
+
+fn check_bindings(root: &Path) -> Result<(), String> {
+    let check_out = root.join("target/uniffi-swift-check");
+    generate_swift_bindings(root, false, &check_out)?;
+    let generated_path = check_out.join("alting_core.swift");
+    let generated = fs::read_to_string(&generated_path)
+        .map_err(|e| format!("failed to read {}: {e}", generated_path.display()))?;
+    let committed_path = root.join(SWIFT_BINDINGS);
+    let committed = fs::read_to_string(&committed_path)
+        .map_err(|e| format!("failed to read {}: {e}", committed_path.display()))?;
+    match bindings_drift(&committed, &generated) {
+        None => {
+            println!("{SWIFT_BINDINGS} matches alting-core");
+            Ok(())
+        }
+        Some(detail) => Err(format!(
+            "{SWIFT_BINDINGS} is stale against alting-core: {detail}\nRegenerate it with `cargo run -p xtask -- generate-bindings` and commit the result."
+        )),
+    }
+}
+
+fn build_xcframework(root: &Path, release: bool, include_ios: bool) -> Result<(), String> {
+    let target_dir = regenerate_bindings(root, release)?;
+    let swift_out = root.join(SWIFT_OUT);
+    let staticlib_path = target_dir.join("libalting_core.a");
+    if !staticlib_path.exists() {
+        return Err(format!("missing {}", staticlib_path.display()));
+    }
 
     let headers_dir = root.join("target/uniffi-headers");
     if headers_dir.exists() {
@@ -196,7 +267,6 @@ fn build_xcframework(root: &Path, release: bool, include_ios: bool) -> Result<()
 
     let generated_header = swift_out.join("alting_coreFFI.h");
     let generated_modulemap = swift_out.join("alting_coreFFI.modulemap");
-    let generated_swift = swift_out.join("alting_core.swift");
 
     fs::copy(&generated_header, headers_dir.join("alting_coreFFI.h"))
         .map_err(|e| format!("failed to copy header: {e}"))?;
@@ -236,19 +306,13 @@ fn build_xcframework(root: &Path, release: bool, include_ios: bool) -> Result<()
     }
     xcb_cmd.args([
         "-output",
-        xcframework_path.to_str().ok_or("non-UTF8 xcframework path")?,
+        xcframework_path
+            .to_str()
+            .ok_or("non-UTF8 xcframework path")?,
     ]);
     run_cmd(&mut xcb_cmd, "xcodebuild -create-xcframework")?;
 
-    let swift_dest_dir = root.join("apps/apple/Sources/AltingFFI");
-    fs::create_dir_all(&swift_dest_dir)
-        .map_err(|e| format!("failed to create {}: {e}", swift_dest_dir.display()))?;
-    let swift_dest = swift_dest_dir.join("alting_core.swift");
-    fs::copy(&generated_swift, &swift_dest)
-        .map_err(|e| format!("failed to copy {}: {e}", swift_dest.display()))?;
-
     println!("Generated {}", xcframework_path.display());
-    println!("Generated {}", swift_dest.display());
     Ok(())
 }
 
@@ -292,7 +356,10 @@ fn build_mac_app(root: &Path, opts: BuildOptions) -> Result<(), String> {
     let bin_dir = run_cmd_capture(&mut bin_path_cmd, "swift build --show-bin-path")?;
     let built_binary = PathBuf::from(bin_dir).join("AltingMac");
     if !built_binary.exists() {
-        return Err(format!("built binary missing at {}", built_binary.display()));
+        return Err(format!(
+            "built binary missing at {}",
+            built_binary.display()
+        ));
     }
 
     let app_bundle = root.join("target/Alting.app");
@@ -528,9 +595,7 @@ fn main() -> ExitCode {
     }
 
     let Some(subcommand) = args.first().map(|s| s.as_str()) else {
-        eprintln!(
-            "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app|check-comments> [--release] [--disable-sandbox] [--ios] [--device]"
-        );
+        eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
 
@@ -538,9 +603,7 @@ fn main() -> ExitCode {
         Ok(opts) => opts,
         Err(err) => {
             eprintln!("xtask error: {err}");
-            eprintln!(
-                "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app|check-comments> [--release] [--disable-sandbox] [--ios] [--device]"
-            );
+            eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -550,10 +613,10 @@ fn main() -> ExitCode {
         "build-mac-app" => build_mac_app(&root, opts),
         "build-dmg" => build_dmg(&root, opts),
         "build-ios-app" => ios::build_ios_app(&root, opts.release, opts.device),
+        "generate-bindings" => regenerate_bindings(&root, opts.release).map(|_| ()),
+        "check-bindings" => check_bindings(&root),
         _ => {
-            eprintln!(
-                "Usage: cargo run -p xtask -- <build-xcframework|build-mac-app|build-dmg|build-ios-app|check-comments> [--release] [--disable-sandbox] [--ios] [--device]"
-            );
+            eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -563,4 +626,42 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bindings_drift;
+
+    #[test]
+    fn identical_bindings_have_no_drift() {
+        assert_eq!(bindings_drift("a\nb\n", "a\nb\n"), None);
+    }
+
+    #[test]
+    fn changed_line_is_reported_with_both_sides() {
+        assert_eq!(
+            bindings_drift("a\nold\nc\n", "a\nnew\nc\n").as_deref(),
+            Some("line 2 differs\n  committed: old\n  generated: new")
+        );
+    }
+
+    #[test]
+    fn missing_and_extra_lines_are_reported() {
+        assert_eq!(
+            bindings_drift("a\n", "a\nadded\n").as_deref(),
+            Some("line 2 is only in the generated file: added")
+        );
+        assert_eq!(
+            bindings_drift("a\nremoved\n", "a\n").as_deref(),
+            Some("line 2 is only in the committed file: removed")
+        );
+    }
+
+    #[test]
+    fn line_ending_only_drift_is_still_drift() {
+        assert_eq!(
+            bindings_drift("a\n", "a").as_deref(),
+            Some("line endings differ")
+        );
+    }
 }
