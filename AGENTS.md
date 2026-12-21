@@ -88,3 +88,4 @@ target/debug/alting ui --port 18089 screenshot --out /tmp/alting-ios.png --appea
 | Rule | Enforcement |
 |------|-------------|
 | Prefer `cargo … --locked` over `--offline` in agent-facing docs | `scripts/check-no-cargo-offline.sh` (CI) |
+| Websocket reconnect backoff for TUI and FFI uses `alting_core::reconnect_delay_ms` | `ws_reconnect` unit tests |

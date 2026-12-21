@@ -1673,7 +1673,7 @@ async fn run_ws_sync_loop(
         })
         .await;
 
-        let delay_ms = (250u64 << attempt.min(6)).min(15_000);
+        let delay_ms = crate::reconnect_delay_ms(attempt);
         attempt = attempt.saturating_add(1);
 
         tokio::select! {
