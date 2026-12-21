@@ -2197,7 +2197,7 @@ fn spawn_ws_loop(
                 Err(_) => {}
             }
 
-            let delay_ms = (300u64 << attempt.min(5)).min(10_000);
+            let delay_ms = alting_core::reconnect_delay_ms(attempt);
             attempt = attempt.saturating_add(1);
             let _ = tx.send(BackendMsg::WsConnection(ConnectionState::Reconnecting));
             tokio::select! {
