@@ -1,11 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Alting macOS installer: installs Alting.app into /Applications and `alting` CLI+TUI into ~/.local/bin.
-# Usage:
-#   curl -fsSL https://raw.githubusercontent.com/jlugner/alting/main/scripts/install-mac.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/jlugner/alting/main/scripts/install-mac.sh | bash -s -- --app-only
-
 REPO="${ALTING_REPO:-jlugner/alting}"
 VERSION="${ALTING_VERSION:-latest}"
 APP_DIR="${ALTING_APP_DIR:-/Applications}"
@@ -107,7 +102,6 @@ install_mac_app_prebuilt() {
   ditto -xk "${tmp}/Alting.zip" "${tmp}/extract"
   [[ -d "${tmp}/extract/Alting.app" ]] || die "Alting.app not found inside release archive."
 
-  # Stop running Alting if open so replacement is clean
   if pgrep -x AltingMac >/dev/null 2>&1; then
     warn "Closing running Alting app before replacing..."
     pkill -x AltingMac || true
@@ -117,7 +111,6 @@ install_mac_app_prebuilt() {
   mkdir -p "$APP_DIR"
   rm -rf "${APP_DIR}/Alting.app"
   ditto "${tmp}/extract/Alting.app" "${APP_DIR}/Alting.app"
-  # Clear quarantine bit for ad-hoc signed community builds
   xattr -cr "${APP_DIR}/Alting.app" 2>/dev/null || true
   log "Installed ${APP_DIR}/Alting.app"
 }

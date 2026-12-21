@@ -1,5 +1,3 @@
--- Initial Alting SQLite schema (WAL + FTS5 + monotonic event log)
-
 CREATE TABLE IF NOT EXISTS principals (
     id           TEXT PRIMARY KEY,
     kind         TEXT NOT NULL CHECK (kind IN ('human', 'agent', 'system')),
