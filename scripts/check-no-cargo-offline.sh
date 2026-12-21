@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Fail when agent-facing docs tell contributors to pass `cargo --offline`.
-# Use `--locked` instead: an empty crate cache then still downloads, while
-# Cargo.lock stays authoritative (see PR #15 / xtask --offline → --locked).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -15,8 +12,6 @@ paths=(
   .cursor
 )
 
-# Command-shaped lines only: `cargo` … `--offline` as a CLI flag.
-# Skip the rule table / ban prose that names the forbidden flag.
 pattern='(^|[[:space:]`])cargo([ \t]+[a-z0-9_-]+)*[ \t]+[^
 ]*--offline'
 

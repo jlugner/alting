@@ -14,18 +14,22 @@ pub struct Offence {
 pub enum Lang {
     Rust,
     Swift,
+    Shell,
+    Sql,
 }
 
 pub fn comment_offences(src: &str, lang: Lang, path: &Path) -> Vec<Offence> {
     match lang {
         Lang::Rust => rust_offences(src, path),
         Lang::Swift => swift_offences(src, path),
+        Lang::Shell => shell_offences(src),
+        Lang::Sql => sql_offences(src),
     }
 }
 
 pub fn format_offence(rel: &str, offence: &Offence) -> String {
     format!(
-        "{rel}:{}:{}: comment not allowed",
+        "{rel}:{}:{}: comment not allowed; remove it (shell may keep only #! shebang)",
         offence.line, offence.col
     )
 }
@@ -38,16 +42,26 @@ pub fn scan_workspace(root: &Path) -> Result<Vec<String>, String> {
     for (rel, path) in files {
         let bytes = fs::read(&path).map_err(|err| io_message(&path, &err))?;
         let src = String::from_utf8(bytes).map_err(|_| format!("invalid UTF-8 in {rel}"))?;
-        let lang = if rel.ends_with(".swift") {
-            Lang::Swift
-        } else {
-            Lang::Rust
-        };
+        let lang = lang_for_rel(&rel).ok_or_else(|| format!("unscanned path {rel}"))?;
         for offence in comment_offences(&src, lang, &path) {
             out.push(format_offence(&rel, &offence));
         }
     }
     Ok(out)
+}
+
+fn lang_for_rel(rel: &str) -> Option<Lang> {
+    if rel.ends_with(".rs") {
+        Some(Lang::Rust)
+    } else if rel.ends_with(".swift") {
+        Some(Lang::Swift)
+    } else if rel.ends_with(".sql") {
+        Some(Lang::Sql)
+    } else if rel.ends_with(".sh") || rel.starts_with("bin/") {
+        Some(Lang::Shell)
+    } else {
+        None
+    }
 }
 
 pub fn run(root: &Path) -> ExitCode {
@@ -379,6 +393,207 @@ fn swift_offences(src: &str, path: &Path) -> Vec<Offence> {
     offences
 }
 
+fn shell_comment_boundary(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(c) if c.is_whitespace() => true,
+        Some(';' | '&' | '|' | '(' | ')' | '<' | '>') => true,
+        _ => false,
+    }
+}
+
+fn shell_offences(src: &str) -> Vec<Offence> {
+    let mut offences = Vec::new();
+    let mut line = 1u32;
+    let mut col = 1u32;
+    let mut chars = src.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut prev: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            line += 1;
+            col = 1;
+            escape = false;
+            prev = Some('\n');
+            continue;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+            escape = false;
+            prev = Some('\n');
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            prev = Some(ch);
+            col += 1;
+            continue;
+        }
+        if in_double {
+            if escape {
+                escape = false;
+                prev = Some(ch);
+                col += 1;
+                continue;
+            }
+            if ch == '\\' {
+                escape = true;
+                prev = Some(ch);
+                col += 1;
+                continue;
+            }
+            if ch == '"' {
+                in_double = false;
+            }
+            prev = Some(ch);
+            col += 1;
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                prev = Some(ch);
+                col += 1;
+            }
+            '"' => {
+                in_double = true;
+                prev = Some(ch);
+                col += 1;
+            }
+            '#' if shell_comment_boundary(prev) => {
+                let shebang = line == 1 && col == 1 && chars.peek() == Some(&'!');
+                if !shebang {
+                    offences.push(Offence { line, col });
+                }
+                while let Some(&next) = chars.peek() {
+                    if next == '\n' || next == '\r' {
+                        break;
+                    }
+                    chars.next();
+                    col += 1;
+                }
+                prev = Some('#');
+            }
+            _ => {
+                prev = Some(ch);
+                col += 1;
+            }
+        }
+    }
+    offences
+}
+
+fn sql_offences(src: &str) -> Vec<Offence> {
+    let mut offences = Vec::new();
+    let mut line = 1u32;
+    let mut col = 1u32;
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch == '\r' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+            }
+            line += 1;
+            col = 1;
+            continue;
+        }
+        if ch == '\n' {
+            i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+        if ch == '\'' {
+            i += 1;
+            col += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        col += 2;
+                        continue;
+                    }
+                    i += 1;
+                    col += 1;
+                    break;
+                }
+                if bytes[i] == b'\r' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\n' {
+                        i += 1;
+                    }
+                    line += 1;
+                    col = 1;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    i += 1;
+                    line += 1;
+                    col = 1;
+                    continue;
+                }
+                i += 1;
+                col += 1;
+            }
+            continue;
+        }
+        if ch == '-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            offences.push(Offence { line, col });
+            i += 2;
+            col += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+                col += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            offences.push(Offence { line, col });
+            i += 2;
+            col += 2;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    col += 2;
+                    break;
+                }
+                if bytes[i] == b'\r' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\n' {
+                        i += 1;
+                    }
+                    line += 1;
+                    col = 1;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    i += 1;
+                    line += 1;
+                    col = 1;
+                    continue;
+                }
+                i += 1;
+                col += 1;
+            }
+            continue;
+        }
+        i += ch.len_utf8();
+        col += 1;
+    }
+    offences
+}
+
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|err| io_message(dir, &err))?;
     for entry in entries {
@@ -401,11 +616,11 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> R
         if !file_type.is_file() {
             continue;
         }
-        if !name.ends_with(".swift") && !name.ends_with(".rs") {
+        let rel = rel_path(root, &path)?;
+        if is_generated(&rel) {
             continue;
         }
-        let rel = rel_path(root, &path)?;
-        if !is_generated(&rel) {
+        if lang_for_rel(&rel).is_some() {
             out.push((rel, path));
         }
     }
@@ -647,7 +862,71 @@ mod tests {
     fn format_offence_line() {
         assert_eq!(
             format_offence("a.rs", &Offence { line: 2, col: 3 }),
-            "a.rs:2:3: comment not allowed"
+            "a.rs:2:3: comment not allowed; remove it (shell may keep only #! shebang)"
+        );
+    }
+
+    #[test]
+    fn shell_shebang_only_allowance() {
+        assert_eq!(
+            offences("#!/usr/bin/env bash\necho ok\n", Lang::Shell, "a.sh"),
+            vec![]
+        );
+        assert_eq!(
+            offences("#!/usr/bin/env bash\n# banned\n", Lang::Shell, "a.sh"),
+            vec![Offence { line: 2, col: 1 }]
+        );
+        assert_eq!(
+            offences("echo ok # banned\n", Lang::Shell, "a.sh"),
+            vec![Offence { line: 1, col: 9 }]
+        );
+        assert_eq!(
+            offences("echo \"# not comment\"\n", Lang::Shell, "a.sh"),
+            vec![]
+        );
+        assert_eq!(
+            offences("echo '# not comment'\n", Lang::Shell, "a.sh"),
+            vec![]
+        );
+        assert_eq!(
+            offences(" # not shebang\n", Lang::Shell, "a.sh"),
+            vec![Offence { line: 1, col: 2 }]
+        );
+        assert_eq!(
+            offences("while [[ $# -gt 0 ]]; do :; done\n", Lang::Shell, "a.sh"),
+            vec![]
+        );
+        assert_eq!(
+            offences("echo ${#REPO}\n", Lang::Shell, "a.sh"),
+            vec![]
+        );
+        assert_eq!(
+            offences("echo foo#notcomment\n", Lang::Shell, "a.sh"),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn sql_bans_line_and_block_comments() {
+        assert_eq!(
+            offences("-- banned\nSELECT 1;\n", Lang::Sql, "a.sql"),
+            vec![Offence { line: 1, col: 1 }]
+        );
+        assert_eq!(
+            offences("SELECT 1; -- banned\n", Lang::Sql, "a.sql"),
+            vec![Offence { line: 1, col: 11 }]
+        );
+        assert_eq!(
+            offences("SELECT '-- not';\n", Lang::Sql, "a.sql"),
+            vec![]
+        );
+        assert_eq!(
+            offences("SELECT '''-- still string';\n", Lang::Sql, "a.sql"),
+            vec![]
+        );
+        assert_eq!(
+            offences("/* banned */\nSELECT 1;\n", Lang::Sql, "a.sql"),
+            vec![Offence { line: 1, col: 1 }]
         );
     }
 
@@ -708,6 +987,9 @@ mod tests {
         write_file(root, "nested/lib.rs", b"// banned\n");
         write_file(root, "scripts/keep.rs", b"// banned\n");
         write_file(root, "scripts/tool.swift", b"// banned\n");
+        write_file(root, "scripts/tool.sh", b"#!/bin/sh\n# banned\n");
+        write_file(root, "bin/worktree", b"#!/bin/sh\n# banned\n");
+        write_file(root, "crates/server/migrations/0001.sql", b"-- banned\n");
         write_file(root, "target/skip.rs", b"// banned\n");
         write_file(root, "target/nested/skip.rs", b"// banned\n");
         write_file(root, "crates/foo/target/skip.rs", b"// banned\n");
@@ -722,18 +1004,22 @@ mod tests {
             "target/AltingFFI/alting_core.swift",
             b"// banned\n",
         );
+        let msg = "comment not allowed; remove it (shell may keep only #! shebang)";
         assert_eq!(
             scan_workspace(root).unwrap(),
             vec![
-                "a.rs:2:1: comment not allowed".to_string(),
-                "apps/apple.swift:1:1: comment not allowed".to_string(),
-                "apps/apple/Foo.swift:1:1: comment not allowed".to_string(),
-                "apps/apple/Sources/AltingFFI/hand.swift:1:1: comment not allowed".to_string(),
-                "apps/apple/Sources/Bar.swift:1:1: comment not allowed".to_string(),
-                "apps/other/Other.swift:1:1: comment not allowed".to_string(),
-                "nested/lib.rs:1:1: comment not allowed".to_string(),
-                "scripts/keep.rs:1:1: comment not allowed".to_string(),
-                "scripts/tool.swift:1:1: comment not allowed".to_string(),
+                format!("a.rs:2:1: {msg}"),
+                format!("apps/apple.swift:1:1: {msg}"),
+                format!("apps/apple/Foo.swift:1:1: {msg}"),
+                format!("apps/apple/Sources/AltingFFI/hand.swift:1:1: {msg}"),
+                format!("apps/apple/Sources/Bar.swift:1:1: {msg}"),
+                format!("apps/other/Other.swift:1:1: {msg}"),
+                format!("bin/worktree:2:1: {msg}"),
+                format!("crates/server/migrations/0001.sql:1:1: {msg}"),
+                format!("nested/lib.rs:1:1: {msg}"),
+                format!("scripts/keep.rs:1:1: {msg}"),
+                format!("scripts/tool.sh:2:1: {msg}"),
+                format!("scripts/tool.swift:1:1: {msg}"),
             ]
         );
     }

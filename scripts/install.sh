@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Alting CLI + TUI installer for Linux (Omarchy / Arch / Ubuntu / etc.) and macOS.
-# Usage:
-#   curl -fsSL https://raw.githubusercontent.com/jlugner/alting/main/scripts/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/jlugner/alting/main/scripts/install.sh | bash -s -- --from-source
-#   curl -fsSL https://raw.githubusercontent.com/jlugner/alting/main/scripts/install.sh | bash -s -- --dir /usr/local/bin
-
 REPO="${ALTING_REPO:-jlugner/alting}"
 INSTALL_DIR="${ALTING_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${ALTING_VERSION:-latest}"

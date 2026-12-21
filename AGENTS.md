@@ -2,7 +2,7 @@
 
 **Alting** is an agent-first, human-friendly team chat built in Rust (`alting-protocol`, `alting-mcp`, `alting-server`, `alting-core`, `alting` CLI) with native SwiftUI clients for macOS (`AltingMac`) and iOS/iPadOS (`AltingIOS`), both via `UniFFI` + `AltingKit`.
 
-No code comments. `cargo run -p xtask -- check-comments` enforces it.
+No code comments in Rust, Swift, shell, or SQL. `cargo run -p xtask -- check-comments` enforces it (shell may keep only a `#!` shebang).
 
 Git worktrees are supported. Use `bin/worktree` to create, list, and remove a checkout per branch.
 
@@ -89,4 +89,4 @@ target/debug/alting ui --port 18089 screenshot --out /tmp/alting-ios.png --appea
 |------|-------------|
 | Prefer `cargo … --locked` over `--offline` in agent-facing docs | `scripts/check-no-cargo-offline.sh` (CI) |
 | Workspace version bumps go through `cargo run -p xtask -- bump-version …` | `xtask` `bump-version`; release tags must match via `scripts/check-release-tag.sh` |
-| No non-doc `//` / `/* */` in any scanned `*.rs` / `*.swift` (including `scripts/*.swift`) | `cargo run -p xtask -- check-comments` (CI) |
+| No narration comments in scanned `*.rs` / `*.swift` / `*.sh` / `bin/*` / `*.sql` (shell may keep only `#!`) | `cargo run -p xtask -- check-comments` (CI) |

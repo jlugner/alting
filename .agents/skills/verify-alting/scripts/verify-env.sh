@@ -171,8 +171,6 @@ for s in servers:
     --messages "$SEED_MESSAGES" \
     --threads "$SEED_THREADS"
 
-  # Relaunch AltingMac with the same --data-dir so WorkspaceStore.refreshAll()
-  # picks up newly seeded channels and bots (@grok, @claw-ops) cleanly.
   "$CLI_BIN" ui --port "$UI_PORT" act quit >/dev/null 2>&1 || true
   for _ in $(seq 1 30); do
     if ! curl -fsS "http://127.0.0.1:${UI_PORT}/ui/health" >/dev/null 2>&1; then
